@@ -18,9 +18,10 @@ import pandas as pd
 import requests
 
 if __package__:
-    from .update_data import OUT_PATH, SHAPEFILE, add_ags, save_output
+    from .update_data import SHAPEFILE, add_ags, save_output
 else:
-    from update_data import OUT_PATH, SHAPEFILE, add_ags, save_output
+    from update_data import SHAPEFILE, add_ags, save_output
+from etl.r2_storage import CHARGING_KEY, read_parquet
 
 API_URL = "https://ladesaeulenregister.bnetza.de/els/service/public/v1/chargepoints"
 
@@ -205,7 +206,7 @@ def build_target(data: dict) -> pd.DataFrame:
 
 
 def validate(df: pd.DataFrame, df_previous: pd.DataFrame | None) -> None:
-    """Check the freshly built DataFrame before it is allowed to overwrite OUT_PATH.
+    """Check the freshly built DataFrame before it is allowed to overwrite the file in R2.
 
     A station-count regression is a hard failure because it has no legitimate
     explanation -- BNetzA's register only grows or holds steady, so a sudden drop
@@ -223,8 +224,8 @@ def validate(df: pd.DataFrame, df_previous: pd.DataFrame | None) -> None:
     df[REQUIRED_COLUMNS], so a missing one already raises a KeyError there.
 
     :param df: output of build_target()
-    :param df_previous: previously-saved parquet (read from OUT_PATH before it
-        gets overwritten), or None if OUT_PATH doesn't exist yet
+    :param df_previous: previously-saved parquet (read from R2 before it
+        gets overwritten), or None if it doesn't exist yet
     :raises ValueError: on any hard-failure condition
     """
     station_count = df["ladestation_id"].nunique()
@@ -291,7 +292,7 @@ def main() -> None:
 
     # must stay ahead of save_output() below -- afterwards the last known-good
     # state is gone and validate() has nothing left to compare against
-    df_previous = pd.read_parquet(OUT_PATH) if OUT_PATH.exists() else None
+    df_previous = read_parquet(CHARGING_KEY)
 
     print("Validiere gegen letzten bekannten Stand...")
     validate(df, df_previous)
@@ -301,7 +302,7 @@ def main() -> None:
 
     # documentDate arrives as "dd.MM.yyyy", save_output expects "YYYY-MM-DD"
     day, month, year = data["documentDate"].split(".")
-    save_output(df, f"{year}-{month}-{day}")
+    save_output(df, f"{year}-{month}-{day}", df_previous)
 
 
 def cli() -> None:
@@ -310,8 +311,8 @@ def cli() -> None:
         main()
     except Exception as exc:
         # last line of defense for a cron entrypoint: any failure must exit
-        # non-zero so the calling GitHub Actions step fails and the git-commit
-        # step never runs, instead of silently overwriting last month's good data
+        # non-zero so the calling GitHub Actions step fails visibly; the upload
+        # to R2 is the last step of main(), so the last good file stays in place
         print(f"FEHLER: {exc}", file=sys.stderr)
         sys.exit(1)
 

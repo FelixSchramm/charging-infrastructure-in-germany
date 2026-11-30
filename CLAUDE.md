@@ -8,12 +8,13 @@ Streamlit dashboard visualizing Germany's public charging infrastructure
 
 ## Stack & tooling
 - Python >=3.12, package manager: **uv** (`uv sync`, `uv run …`). Venv: `.venv/`.
-- Key deps: streamlit==1.54.0, pandas, geopandas, plotly, folium, pyarrow.
+- Key deps: streamlit==1.54.0, pandas, geopandas, plotly, folium, pyarrow, boto3.
 
 ## Run
 ```bash
-uv run streamlit run 01_app/app.py
+uv run --env-file .env streamlit run 01_app/app.py
 ```
+`.env` holds the R2 credentials (see `etl/r2_storage.md`).
 
 ## Layout
 - `01_app/app.py` — schlanker Entry-Point, orchestriert nur die Abschnitte.
@@ -22,32 +23,36 @@ uv run streamlit run 01_app/app.py
 - `01_app/filters.py` — Seitenleisten-Filter + Anwendung auf die Daten.
 - `01_app/sections/` — je ein Modul pro Abschnitt (header, kpis, timeseries,
   analyses, map_view, info).
-- `01_app/_data_version.py` — `LAST_UPDATED` stamp; imported by the app so a
-  data commit forces a Streamlit Cloud redeploy. Overwritten by the CI workflows.
-- `etl/bnetza/update_data.py` — downloads BNetzA xlsx, writes the parquet. Shared
+- `etl/bnetza/update_data.py` — downloads BNetzA xlsx, writes the parquet to R2. Shared
   helpers (`add_ags`, `save_output`, paths) are imported by the script below.
 - `etl/bnetza/update_data_official.py` — alternative source: BNetzA's official daily
   JSON API, same output schema. Run daily by `update_data_api.yml`.
   Explained in `etl/bnetza/update_data_official.md`.
-- `etl/kba/update_kba_data.py` — updates the KBA EV-stock parquet.
+- `etl/kba/update_kba_data.py` — updates the KBA EV-stock parquet in R2.
+- `etl/r2_storage.py` — read/overwrite parquet objects in Cloudflare R2 with a
+  plausibility check before every overwrite. Explained in `etl/r2_storage.md`.
+  Shared by the BNetzA and KBA pipelines; `scripts/` only holds thin
+  compatibility shims.
 - `etl/afir/` — Mobilithek pipeline, public templates, synthetic fixtures and field reports. Keep private runtime data outside the checkout.
 - `etl/obelis/process_obelis_ladevorgaenge.py` — aggregates manually downloaded OBELIS sessions.
-- `02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` — main data (~7 MB).
-- `02_data/03_computed_data/kba_ev_bestand.parquet` — KBA EV stock.
+- R2 object `combined_ladestation_ladepunkt.parquet` — main data (~8 MB), data date
+  as object metadata `datenstand`.
+- R2 object `kba_ev_bestand.parquet` — KBA EV stock.
 - `02_data/02_meta_data/…/VG250_KRS.shp` — district shapefile for spatial join.
 
 ## Data pipeline (GitHub Actions)
 - `.github/workflows/update_data_api.yml` — daily (07:20 UTC), official BNetzA
-  API, commits the charging parquet + `_data_version.py`.
+  API, overwrites the charging parquet in R2. Also re-enables all cron workflows
+  so GitHub does not disable them after 60 days without commits.
 - `.github/workflows/update_data.yml` — monthly (5th, 06:00 UTC), XLSX fallback,
-  commits the same two files.
-- `.github/workflows/update_kba_data.yml` — yearly (May 5, 06:00 UTC), commits the KBA parquet.
-- Data is committed **into the repo** (read directly by Streamlit Cloud). See the
-  README note for the trade-off and possible bucket/DuckDB future steps.
+  overwrites the same object.
+- `.github/workflows/update_kba_data.yml` — yearly (May 5, 06:00 UTC), overwrites the KBA parquet.
+- Data is **not** in the repo. Secrets `R2_*` in GitHub (read/write token) and
+  Streamlit Cloud (read-only token).
 
 ## Conventions
-- App reads parquet via paths relative to repo root (cwd), e.g.
-  `pd.read_parquet('02_data/03_computed_data/…')`.
+- App reads parquet from R2 (`_read_r2_parquet` in `data_loading.py`); the shapefile
+  stays in the repo and is read via a path relative to the repo root.
 - `@st.cache_data(ttl=3600)` on the loaders — refreshes hourly.
 - Commit messages / PRs: no AI-attribution lines.
 # AI Coding Instructions

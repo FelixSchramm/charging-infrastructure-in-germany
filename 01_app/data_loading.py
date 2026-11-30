@@ -4,8 +4,11 @@ Alle Loader sind mit ``@st.cache_data(ttl=3600)`` versehen und werden somit
 stündlich aufgefrischt.
 """
 
+import os
+from io import BytesIO
 from pathlib import Path
 
+import boto3
 import geopandas as gpd
 import pandas as pd
 import streamlit as st
@@ -22,12 +25,33 @@ from config import (
 
 PROJECT_ROOT = Path(__file__).parent.parent
 
-CHARGING_PARQUET = "02_data/03_computed_data/combined_ladestation_ladepunkt.parquet"
-KBA_PARQUET = PROJECT_ROOT / "02_data/03_computed_data/kba_ev_bestand.parquet"
+# Object keys in the R2 bucket, written by the ETL scripts in etl/ (see
+# etl/r2_storage.md). Credentials come from environment variables, which
+# Streamlit Cloud fills from the app secrets.
+CHARGING_KEY = "combined_ladestation_ladepunkt.parquet"
+KBA_KEY = "kba_ev_bestand.parquet"
 SHAPEFILE = (
     PROJECT_ROOT
     / "02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp"
 )
+
+
+def _read_r2_parquet(key: str) -> tuple[pd.DataFrame, str | None]:
+    """Read a parquet object from R2 together with its data date.
+
+    :param key: object key
+    :return: DataFrame and the ``datenstand`` metadata (None if not set)
+    """
+    client = boto3.client(
+        "s3",
+        endpoint_url=os.environ["R2_ENDPOINT"],
+        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        region_name="auto",
+    )
+    obj = client.get_object(Bucket=os.environ["R2_BUCKET"], Key=key)
+    df = pd.read_parquet(BytesIO(obj["Body"].read()))
+    return df, obj.get("Metadata", {}).get("datenstand")
 
 
 def _leistungskategorie(leistung):
@@ -82,22 +106,20 @@ def _aggregate_to_ladepunkte(df: pd.DataFrame) -> pd.DataFrame:
 def load_data():
     """Load the charging register, aggregate to charging points, and add derived columns.
 
-    :return: Prepared charging-point DataFrame, or ``None`` if the parquet is missing.
+    :return: Prepared charging-point DataFrame and its data date, or
+        ``(None, None)`` if the file cannot be read from R2.
     """
     try:
-        df = pd.read_parquet(CHARGING_PARQUET)
-        df["Inbetriebnahmedatum"] = pd.to_datetime(df["Inbetriebnahmedatum"], errors="coerce")
-        df["Jahr"] = df["Inbetriebnahmedatum"].dt.year
-        df.dropna(subset=["Inbetriebnahmedatum", "Bundesland", "KreisKreisfreieStadt"], inplace=True)
-        df = _aggregate_to_ladepunkte(df)
-        df["Leistungskategorie"] = df["LadeleistungInKW"].apply(_leistungskategorie)
-        return df
-    except FileNotFoundError:
-        st.error(
-            "FEHLER: Die Datei 'combined_ladestation_ladepunkt.parquet' wurde nicht "
-            "gefunden. Bitte überprüfe den Pfad."
-        )
-        return None
+        df, datenstand = _read_r2_parquet(CHARGING_KEY)
+    except Exception as exc:
+        st.error(f"FEHLER: Ladepunkt-Daten konnten nicht aus R2 geladen werden ({exc}).")
+        return None, None
+    df["Inbetriebnahmedatum"] = pd.to_datetime(df["Inbetriebnahmedatum"], errors="coerce")
+    df["Jahr"] = df["Inbetriebnahmedatum"].dt.year
+    df.dropna(subset=["Inbetriebnahmedatum", "Bundesland", "KreisKreisfreieStadt"], inplace=True)
+    df = _aggregate_to_ladepunkte(df)
+    df["Leistungskategorie"] = df["LadeleistungInKW"].apply(_leistungskategorie)
+    return df, datenstand
 
 
 @st.cache_data(ttl=3600)
@@ -121,11 +143,15 @@ def load_geodata():
 def load_kba_data():
     """Lädt den KBA-EV-Bestand (BEV/PHEV je Zulassungsbezirk)."""
     try:
-        return pd.read_parquet(KBA_PARQUET)
+        return _read_r2_parquet(KBA_KEY)[0]
     except Exception:
         return None
 
 
 def load_all():
-    """Lädt alle drei Datenquellen und gibt sie als Tupel zurück."""
-    return load_data(), load_geodata(), load_kba_data()
+    """Lädt alle drei Datenquellen und gibt sie als Tupel zurück.
+
+    :return: Ladepunkte, Datenstand der Ladepunkte, Kreisgeometrien, KBA-Bestand
+    """
+    df, datenstand = load_data()
+    return df, datenstand, load_geodata(), load_kba_data()

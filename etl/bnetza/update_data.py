@@ -1,15 +1,20 @@
 import re
+import sys
 import requests
 import pandas as pd
 import geopandas as gpd
 from io import BytesIO
 from pathlib import Path
 
-DOWNLOAD_PAGE = "https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/DownloadundKontakt.html"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    # Run as a plain script (python etl/bnetza/update_data.py): the repo root is
+    # not on sys.path yet, but the shared R2 helper lives in the etl package.
+    sys.path.insert(0, str(REPO_ROOT))
+from etl.r2_storage import CHARGING_KEY, read_parquet, write_parquet
+
+DOWNLOAD_PAGE = "https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/DownloadundKontakt.html"
 SHAPEFILE = REPO_ROOT / "02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp"
-OUT_PATH = REPO_ROOT / "02_data/03_computed_data/combined_ladestation_ladepunkt.parquet"
-VERSION_PATH = REPO_ROOT / "01_app/_data_version.py"
 
 
 def get_xlsx_url() -> str:
@@ -131,27 +136,24 @@ def add_ags(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def save_output(df: pd.DataFrame, datenstand: str | None) -> None:
-    """Schreibt das Parquet nach OUT_PATH und den Datenstand nach VERSION_PATH.
+def save_output(
+    df: pd.DataFrame, datenstand: str | None, df_previous: pd.DataFrame | None
+) -> None:
+    """Overwrite the charging parquet in R2, with the data date as metadata.
 
-    Wird auch von update_data_official.py genutzt, damit beide Pipelines
-    identisch schreiben.
+    Also used by update_data_official.py, so both pipelines write identically.
 
-    :param df: fertiger Ladepunkt-DataFrame
-    :param datenstand: Datum als "YYYY-MM-DD", oder None wenn nicht ermittelbar
+    :param df: finished charging-point DataFrame
+    :param datenstand: date as "YYYY-MM-DD", or None if it could not be determined
+    :param df_previous: current file in R2 (for the plausibility check), or None
+    :return: None
     """
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(OUT_PATH, index=False)
-    print(f"Gespeichert: {OUT_PATH} ({OUT_PATH.stat().st_size / 1e6:.1f} MB)")
+    if not datenstand:
+        print("Warnung: kein Datenstand ermittelt")
+    write_parquet(df, CHARGING_KEY, df_previous, "ladestation_id", datenstand)
     print(
         f"Fertig: {len(df)} Ladepunkte aus {df['ladestation_id'].nunique()} Stationen"
     )
-
-    if datenstand:
-        VERSION_PATH.write_text(f'LAST_UPDATED = "{datenstand}"\n')
-        print(f"Datenstand: {datenstand} -> {VERSION_PATH}")
-    else:
-        print("Warnung: kein Datenstand ermittelt, _data_version.py unverändert")
 
 
 def main():
@@ -170,7 +172,7 @@ def main():
     print("Räumliche Zuordnung AGS via Shapefile...")
     df = add_ags(df)
 
-    save_output(df, datenstand)
+    save_output(df, datenstand, read_parquet(CHARGING_KEY))
 
 
 if __name__ == "__main__":
