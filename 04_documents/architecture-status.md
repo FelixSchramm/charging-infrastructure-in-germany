@@ -8,7 +8,7 @@ Tracks implementation progress of the target architecture described in
 **Update this file whenever a step below is completed.** That is what keeps it authoritative.
 Don't duplicate research results here — link to [open-questions.md](open-questions.md) instead.
 
-- **Last updated:** 2026-11-30
+- **Last updated:** 2026-12-01
 - **Overall status:** Interim step — parquet files moved from Git to R2 (flat object keys,
   overwrite on every run, see `etl/r2_storage.md`). The layered model is not started.
 
