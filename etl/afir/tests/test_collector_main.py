@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from etl.afir.collector.main import DEFAULT_DATA_DIR, main, resolve_data_dir
+from etl.afir.collector.config import DEFAULT_DATA_DIR
+from etl.afir.collector.main import main, resolve_data_dir
 
 # ``python -m etl...`` resolves the package from the working directory.
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -116,3 +117,24 @@ def test_module_entrypoint_once_subprocess(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert f"once=True, data_dir={tmp_path}" in result.stderr
+
+
+def test_main_returns_2_on_invalid_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify an invalid ``AFIR_*`` value aborts with exit code 2 and a log line.
+
+    :param tmp_path: temporary directory provided by pytest
+    :param monkeypatch: pytest monkeypatch fixture
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    monkeypatch.setenv("AFIR_POLL_SECONDS", "abc")
+
+    with caplog.at_level(logging.ERROR, logger="etl.afir.collector.main"):
+        exit_code = main(["--once", "--data-dir", str(tmp_path)])
+
+    assert exit_code == 2
+    assert "AFIR_POLL_SECONDS" in caplog.text
