@@ -11,6 +11,9 @@ import pytest
 
 from etl.afir.collector.main import DEFAULT_DATA_DIR, main, resolve_data_dir
 
+# ``python -m etl...`` resolves the package from the working directory.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 def test_main_once_with_data_dir(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -108,6 +111,7 @@ def test_module_entrypoint_once_subprocess(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        cwd=REPO_ROOT,
     )
 
     assert result.returncode == 0

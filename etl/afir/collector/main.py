@@ -61,12 +61,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     :return: process exit code (``0`` on success)
     """
     args = build_parser().parse_args(argv)
-    # Configure logging only when no root handlers exist so pytest caplog works.
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
     data_dir = resolve_data_dir(args.data_dir)
     logger.info(
