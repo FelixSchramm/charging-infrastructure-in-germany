@@ -552,6 +552,14 @@ def test_empty_or_missing_root_and_message_container(caplog):
     assert points_df.empty and list(points_df.columns) == POINT_COLUMNS
     assert tariffs_df.empty and list(tariffs_df.columns) == TARIFF_COLUMNS
 
+    caplog.clear()
+    dyn = load_payload(FIXTURES / "dyn_snapshot.json")
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        dyn_points, dyn_tariffs = parse_static(dyn, offer_id="offer-dyn")
+    assert "No static payload root" in caplog.text
+    assert dyn_points.empty and list(dyn_points.columns) == POINT_COLUMNS
+    assert dyn_tariffs.empty and list(dyn_tariffs.columns) == TARIFF_COLUMNS
+
     small = load_payload(FIXTURES / "stat_small.json")
     wrapped = {"messageContainer": {"payload": [small["payload"]]}}
     p_wrapped, t_wrapped = parse_static(wrapped, offer_id="offer-wrapped")
@@ -674,3 +682,36 @@ def test_point_adhoc_overrides_station_tariff_while_contract_inherits():
     assert p1.iloc[0]["price_kwh"] == pytest.approx(0.44)
     assert len(p2) == 2
     assert set(p2["energy_rate_idg"]) == {"b4000000-0000-4000-8000-000000000001"}
+
+
+def test_zero_kwh_with_unpriced_net_minute_not_marked_free(caplog):
+    """Do not infer ``is_free`` when a non-zero net price lacks ``taxRate``.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    rates = [
+        {
+            "idG": "r-mixed",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [
+                {"priceType": {"value": "pricePerKWh"}, "value": 0.0},
+                {
+                    "priceType": {"value": "pricePerMinute"},
+                    "value": 0.20,
+                    "taxIncluded": False,
+                },
+            ],
+        }
+    ]
+    doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        _, tariffs_df = parse_static(doc, offer_id="offer-mixed")
+
+    assert "without taxRate" in caplog.text
+    row = tariffs_df.iloc[0]
+    assert bool(row["is_free"]) is False
+    assert row["price_kwh"] == 0.0
+    assert pd.isna(row["price_minute"])
+    assert row["price_minute_raw"] == pytest.approx(0.20)

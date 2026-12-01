@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _EVSE_ID_RE = re.compile(r"^[A-Z]{2}\*")
-_NUMERIC_RE = re.compile(r"\d+")
+_NUMERIC_RE = re.compile(r"[0-9]+")
 
 POINT_COLUMNS = [
     "offer_id",
@@ -609,7 +609,16 @@ def _parse_rate_rows(
                 for k in ("price_kwh", "price_minute", "price_session")
                 if row[k] is not None
             ]
-            if present_prices and all(p == 0.0 for p in present_prices):
+            present_raw = [
+                row[k]
+                for k in ("price_kwh_raw", "price_minute_raw", "price_session_raw")
+                if row[k] is not None
+            ]
+            if (
+                present_prices
+                and all(p == 0.0 for p in present_prices)
+                and all(r == 0.0 for r in present_raw)
+            ):
                 row["is_free"] = True
 
     return ordered_rows
@@ -624,17 +633,23 @@ def _iter_payload_objects(payload: dict[str, Any]) -> list[dict[str, Any]]:
     :param payload: parsed JSON object
     :return: list of payload dicts with ``aegiEnergyInfrastructureTablePublication``
     """
+    candidates: list[dict[str, Any]] = []
     if isinstance(payload.get("payload"), dict):
-        return [payload["payload"]]
-    mc = _as_dict(payload.get("messageContainer"))
-    mc_payload = mc.get("payload")
-    if isinstance(mc_payload, list):
-        return [item for item in mc_payload if isinstance(item, dict)]
-    if isinstance(mc_payload, dict):
-        return [mc_payload]
-    if "aegiEnergyInfrastructureTablePublication" in payload:
-        return [payload]
-    return []
+        candidates = [payload["payload"]]
+    else:
+        mc = _as_dict(payload.get("messageContainer"))
+        mc_payload = mc.get("payload")
+        if isinstance(mc_payload, list):
+            candidates = [item for item in mc_payload if isinstance(item, dict)]
+        elif isinstance(mc_payload, dict):
+            candidates = [mc_payload]
+        elif isinstance(payload.get("aegiEnergyInfrastructureTablePublication"), dict):
+            candidates = [payload]
+    return [
+        item
+        for item in candidates
+        if isinstance(item.get("aegiEnergyInfrastructureTablePublication"), dict)
+    ]
 
 
 def _extract_point_dict(wrapper: Any) -> dict[str, Any] | None:
