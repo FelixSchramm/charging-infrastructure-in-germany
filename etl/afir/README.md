@@ -233,6 +233,25 @@ Der statische Parser liest DATEX-II-v3-Stammdatenpakete (`aegiEnergyInfrastructu
 - **Tarifebene und Zeitfenster:** Ad-hoc-Tarife werden zuerst am Ladepunkt gesucht und sonst von der Station auf alle ihre Ladepunkte vererbt (Tesla). Zeitabhängige Preise (`overallPeriod`/`validPeriod`/`recurringTimePeriodOfDay`) erzeugen eine Zeile je Zeitfenster (`valid_from_time`, `valid_to_time`); unterschiedliche Preistypen desselben Zeitfensters (z. B. `pricePerKWh` + `pricePerMinute` bei EnBW) stehen in derselben Zeile. Da `energyRate.idG` nicht eindeutig ist (EnBW: überall `adHoc`), bildet `(refill_point_idg, energy_rate_idg, position)` den eindeutigen Schlüssel.
 - **Steuer und Minutenpreis:** Bei `taxIncluded = false` werden `price_kwh`, `price_minute` und `price_session` brutto gespeichert (`round(raw * (1 + taxRate / 100), 4)`); fehlt `taxRate` bei einem Nettopreis, warnt der Parser und lässt den Bruttowert leer (`NaN`), während der Rohwert in `price_*_raw` erhalten bleibt. `fromMinute` und `toMinute` aus `timeBasedApplicability` werden unverändert (inklusive `0`) übernommen. Bei `priceType = "free"` stehen `is_free = True` und alle drei Bruttopreise auf `0.0`.
 
+## Status-Parser (`parser/parse_dynamic.py`)
+
+Der dynamische Parser wandelt ein DATEX-II-v3-Statuspaket (`aegiEnergyInfrastructureStatusPublication`, Snapshot oder Delta) in eine flache Tabelle und Paket-Metadaten um. Er nutzt `load_payload` aus `parse_static.py` (#75).
+
+| Funktion | Zweck |
+|---|---|
+| `parse_dynamic(payload, offer_id, fetched_at)` | liefert `(status_df, package_info)` mit festem Spaltenschema (`STATUS_COLUMNS`); `fetched_at` muss eine Zeitzone haben (sonst `ValueError`). Fehlende optionale Felder werden `None`/`NaN`, nie `KeyError` |
+
+**Ausgabe:**
+
+- **`package_info` (`dict`):** `exchange_kind` (`snapshot` für `snapshotPull`/`snapshotPush`, `delta` für `deltaPull`/`deltaPush`, sonst `unknown` mit Warnung aus `messageContainer.exchangeInformation.exchangeContext.codedExchangeProtocol`) und `publication_time` (UTC-Zeitstempel oder `None`).
+- **`status_df` (eine Zeile je Ladepunktstatus bzw. je `energyRateUpdate`):** `offer_id`, `refill_point_idg` (`reference.idG`), `refill_point_version` (`reference.versionG`), `raw_status` (`status.value`, bei `extendedG` der `extendedValueG`), `observed_at` (UTC), `energy_rate_idg`, `price_kwh`, `price_minute`, `price_session`, `currency` (aus `energyRateUpdate`, sonst `None`/`NaN`). Eine `evse_id` wird hier bewusst **nicht** aufgelöst; die Zuordnung `refill_point_idg → evse_id` erfolgt in #77 über die Stammdaten.
+
+**Regeln:**
+
+- **Statusobjekte und Live-Varianten:** Unterstützt sowohl `aegiElectricChargingPointStatus` (Profil, Tesla) als auch `aegiRefillPointStatus` (EnBW). Profilversionen (`modelBaseVersionG`, `profileVersionG`) werden per `INFO`-Log protokolliert und nicht geprüft. `plannedRefillPointStatus` beschreibt keinen aktuellen Zustand und wird ignoriert. Statuswerte wie Teslas `occupied` bleiben unverändert in `raw_status` (Klassenabbildung folgt in #76).
+- **Zeitstempel-Rückfallkette (`observed_at` in UTC):** `lastUpdated` am Ladepunkt → `lastUpdated` an der Station → `publicationTime` → `fetched_at`. Ungültige ISO-8601-Werte lösen eine Warnung aus und fallen auf die nächste Ebene zurück.
+- **Preisänderungen (`energyRateUpdate`):** `pricePerKWh`, `pricePerMinute`, `basePrice`/`flatRate` (`price_session`) und `free` (`0.0` für ungesetzte Preisfelder) werden wie im Stammdaten-Parser verarbeitet (inklusive Netto-zu-Brutto-Umrechnung bei `taxIncluded = false`). Ohne `energyRateUpdate` bleiben alle Preisfelder `None`/`NaN`.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
