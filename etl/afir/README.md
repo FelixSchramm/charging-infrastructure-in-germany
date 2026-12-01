@@ -210,6 +210,29 @@ Der Push-Empfänger ist der Standardweg für dynamische Abos mit vielen Deltas (
   - **Quittung:** Nach erfolgreichem Schreiben antwortet der Empfänger mit HTTP `200`, `Content-Type: text/xml`, `Content-Encoding: gzip` und einer gültigen DATEX-II-v3-`putSnapshotDataOutput`-XML (`returnStatus = ack`, `codedExchangeProtocol` aus dem empfangenen Paket mit Fallback `snapshotPush`, aktueller `messageGenerationTimestamp` in UTC).
 - **Herzschlag:** Ein Hintergrund-Thread schreibt beim Start und danach jede volle Minute eine Zeile in `<Datenverzeichnis>/raw/afir/fetchlog/date=<YYYY-MM-DD>/<HH>Z.jsonl` mit `source: "receiver"`, `alive: true` und `packages` (Anzahl empfangener Pakete je Angebot seit dem letzten Herzschlag; alle konfigurierten `push`-Abos stehen auch bei `0` Paketen darin). Minuten ohne Herzschlag gelten in #78 als Ausfall.
 
+## Stammdaten-Parser (`parser/parse_static.py`)
+
+Der statische Parser liest DATEX-II-v3-Stammdatenpakete (`aegiEnergyInfrastructureTablePublication`) ein und erzeugt zwei flache Tabellen (Ladepunkte und Ad-hoc-Tarife). Die Stammdaten werden vor den dynamischen Paketen (#74) benötigt, weil Statusmeldungen nur auf die internen `idG`-Kennungen verweisen.
+
+| Funktion | Zweck |
+|---|---|
+| `load_payload(path_or_bytes)` | lädt ein JSON-Objekt aus einem Dateipfad (`.json`, `.json.gz`) oder aus rohen bzw. gzip-komprimierten Bytes (z. B. `record["body"].encode("utf-8", "surrogateescape")` aus `iter_raw`, #70); wird auch vom dynamischen Parser (#74) genutzt |
+| `parse_static(payload, offer_id)` | liefert `(points_df, tariffs_df)` mit festem Spaltenschema (`POINT_COLUMNS`, `TARIFF_COLUMNS`); fehlende optionale Felder werden `None`/`NaN`/`NaT`, nie `KeyError` |
+
+**Ausgabespalten:**
+
+- **`points_df` (Ladepunkte):** `offer_id`, `site_idg`, `station_idg`, `refill_point_idg`, `refill_point_version`, `evse_id`, `station_id_bnetza`, `operator_id`, `latitude`, `longitude`, `postcode`, `max_power_kw` (Maximum `maxPowerAtSocket / 1000`), `connector_types` (kommagetrennt, ohne Duplikate), `last_updated` (UTC).
+- **`tariffs_df` (nur Ad-hoc-Tarife, `ratePolicy == "adHoc"`):** `offer_id`, `refill_point_idg`, `energy_rate_idg`, `position`, `rate_policy`, `currency`, `price_kwh`, `price_minute`, `price_session` (`basePrice` oder `flatRate`), `price_kwh_raw`, `price_minute_raw`, `price_session_raw`, `tax_included`, `tax_rate`, `from_minute`, `to_minute`, `valid_from_time`, `valid_to_time`, `is_free`.
+
+**Regeln aus den Live-Befunden (Tesla, EnBW):**
+
+- **Profilversion:** `modelBaseVersionG` und `profileVersionG` werden per `INFO`-Log protokolliert und nicht geprüft (Tesla liefert `3.6` / `01-00-00G`, EnBW variiert die Schreibweise von `profileNameG`).
+- **EVSE-ID:** zuerst `externalIdentifier` mit `extendedValueG == "evseId"`, sonst `idG`, wenn es mit einem zweistelligen Ländercode und Stern beginnt (`^[A-Z]{2}\*`, Tesla und EnBW). Ladepunkte ohne EVSE-ID bleiben mit `evse_id = None` erhalten.
+- **BNetzA-Stations-ID:** zuerst `stationIdBNetzA` an der Station, sonst ein rein numerisches `operatorIdBNetzA` direkt am Stationsobjekt (EnBW). Die Betreiberkennung im `operator`-Objekt (z. B. `ENB`) wird nicht als Stations-ID verwendet.
+- **Koordinaten, PLZ, Betreiber-ID:** von der Station, mit Rückfall auf den Standort (`site`), falls an der Station nicht gesetzt.
+- **Tarifebene und Zeitfenster:** Ad-hoc-Tarife werden zuerst am Ladepunkt gesucht und sonst von der Station auf alle ihre Ladepunkte vererbt (Tesla). Zeitabhängige Preise (`overallPeriod`/`validPeriod`/`recurringTimePeriodOfDay`) erzeugen eine Zeile je Zeitfenster (`valid_from_time`, `valid_to_time`); unterschiedliche Preistypen desselben Zeitfensters (z. B. `pricePerKWh` + `pricePerMinute` bei EnBW) stehen in derselben Zeile. Da `energyRate.idG` nicht eindeutig ist (EnBW: überall `adHoc`), bildet `(refill_point_idg, energy_rate_idg, position)` den eindeutigen Schlüssel.
+- **Steuer und Minutenpreis:** Bei `taxIncluded = false` werden `price_kwh`, `price_minute` und `price_session` brutto gespeichert (`round(raw * (1 + taxRate / 100), 4)`); fehlt `taxRate` bei einem Nettopreis, warnt der Parser und lässt den Bruttowert leer (`NaN`), während der Rohwert in `price_*_raw` erhalten bleibt. `fromMinute` und `toMinute` aus `timeBasedApplicability` werden unverändert (inklusive `0`) übernommen. Bei `priceType = "free"` stehen `is_free = True` und alle drei Bruttopreise auf `0.0`.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
