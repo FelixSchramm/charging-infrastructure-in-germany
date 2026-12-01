@@ -360,10 +360,11 @@ ls -lt /srv/afir/raw/afir/dyn/offer_id=*/date=*/*.jsonl.gz | head
 ```
 
 Prüfen, ob jede Minute ein Herzschlag (`"source": "receiver"`, `"alive": true`)
-im Abrufprotokoll landet (`tail -n 5` gibt die letzten 5 Zeilen aus):
+im Abrufprotokoll landet (`ls -t ... | head -n 1` wählt die neueste
+Stundendatei, `tail -n 5` gibt deren letzte 5 Zeilen aus):
 
 ```bash
-tail -n 5 /srv/afir/raw/afir/fetchlog/date=*/*.jsonl
+tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 ```
 
 ### 5. Häufige Fehler beim Push-Empfänger
@@ -412,8 +413,21 @@ du -sh /srv/afir/*
 
 ## 6. Häufige Fehler (Pull-Collector)
 
-Die Meldungen stehen im Collector-Log
-(`docker compose --env-file ~/docker/afir/secrets/.env logs --tail 100 afir-collector`):
+Im Container-Log siehst du die Durchgangs-Zähler (`errors=...`,
+`unavailable=...`), 404-Pausen und Konfigurationsfehler (`logs --tail 100`
+zeigt die letzten 100 Logzeilen):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env logs --tail 100 afir-collector
+```
+
+Den genauen HTTP-Status (`http_status`) und die Fehlermeldung (`error`) je Abo
+schreibt der Collector ins Abrufprotokoll (`ls -t ... | head -n 1` wählt die
+neueste Stundendatei, `tail -n 5` zeigt deren letzte 5 Durchgänge):
+
+```bash
+tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
+```
 
 - **HTTP 200 mit HTML (`unexpected content type 'text/html...'`):** Falscher
   Pfad in `AFIR_BASE_URL` (z. B. großes `V1.0` statt `v1.0` — die Mobilithek
