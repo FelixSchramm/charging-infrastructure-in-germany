@@ -31,6 +31,7 @@ from etl.afir.parser.parse_static import (
     parse_static,
 )
 from etl.afir.prices import DAILY_PRICE_COLUMNS, daily_prices
+from etl.afir.sites import SITE_ENRICHMENT_COLUMNS, enrich_sites
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -92,7 +93,7 @@ def test_schemas_follow_the_modules_that_build_the_tables():
     """A column added to the daily, state, or sites tables must be in the schemas."""
     assert DAILY_SCHEMA.names == ["date", *DAILY_COLUMNS, *DAILY_PRICE_COLUMNS[2:]]
     assert STATE_SCHEMA.names == STATE_COLUMNS
-    assert SITES_SCHEMA.names == POINT_COLUMNS
+    assert SITES_SCHEMA.names == [*POINT_COLUMNS, *SITE_ENRICHMENT_COLUMNS]
 
 
 def test_merge_joins_minutes_and_prices_of_the_same_points(pipeline, merged):
@@ -546,8 +547,8 @@ def test_write_state_rejects_a_missing_key(tmp_path, pipeline):
 
 
 def test_write_sites_round_trips_and_replaces_partition(tmp_path, pipeline):
-    """``write_sites`` preserves all #75 columns and atomically replaces reruns."""
-    sites = pipeline["sites"]
+    """``write_sites`` preserves all #75/#86 columns and atomically replaces reruns."""
+    sites = enrich_sites(pipeline["sites"], None)
 
     path = write_sites(sites, tmp_path, DAY)
 
@@ -571,18 +572,19 @@ def test_write_sites_round_trips_and_replaces_partition(tmp_path, pipeline):
 
 def test_write_sites_empty_and_validation(tmp_path, pipeline):
     """Empty snapshots write cleanly; missing offer_id or columns are rejected."""
-    empty_path = write_sites(_empty_points_df(), tmp_path, DAY)
+    empty_path = write_sites(enrich_sites(_empty_points_df(), None), tmp_path, DAY)
     table = pq.ParquetFile(empty_path).read()
     assert table.num_rows == 0
     assert table.schema.equals(SITES_SCHEMA)
 
-    broken = pipeline["sites"].copy()
+    enriched = enrich_sites(pipeline["sites"], None)
+    broken = enriched.copy()
     broken["offer_id"] = broken["offer_id"].astype(object)
     broken.loc[0, "offer_id"] = None
     with pytest.raises(ValueError, match="non-nullable"):
         write_sites(broken, tmp_path, DAY)
     with pytest.raises(KeyError):
-        write_sites(pipeline["sites"].drop(columns="evse_id"), tmp_path, DAY)
+        write_sites(enriched.drop(columns="evse_id"), tmp_path, DAY)
 
 
 @pytest.mark.parametrize("writer", ["daily", "state", "sites"])
@@ -605,6 +607,6 @@ def test_writers_reject_a_day_that_is_no_calendar_date(
         elif writer == "state":
             write_state(pipeline["carry_out"], tmp_path, day)
         else:
-            write_sites(pipeline["sites"], tmp_path, day)
+            write_sites(enrich_sites(pipeline["sites"], None), tmp_path, day)
 
     assert list(tmp_path.iterdir()) == []

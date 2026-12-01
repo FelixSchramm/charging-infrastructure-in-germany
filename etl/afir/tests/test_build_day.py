@@ -24,7 +24,6 @@ from etl.afir.collector.raw import append_raw
 from etl.afir.coverage import day_bounds_utc
 from etl.afir.events import EVENT_COLUMNS
 from etl.afir.output import DAILY_SCHEMA, SITES_SCHEMA, STATE_SCHEMA
-from etl.afir.parser.parse_static import POINT_COLUMNS
 from etl.afir.retention import read_last_built_day
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -277,7 +276,7 @@ def test_end_to_end_two_consecutive_days_with_carry_in_and_idempotency(
     events_meta = pq.ParquetFile(s1.events_path).metadata
     assert events_meta.row_group(0).column(0).compression == "ZSTD"
     sites1 = pd.read_parquet(s1.sites_path)
-    assert list(sites1.columns) == POINT_COLUMNS
+    assert list(sites1.columns) == SITES_SCHEMA.names
     assert len(sites1) == 4
     assert set(sites1["evse_id"].dropna()) == {EVSE_1, EVSE_2, EVSE_4}
 
@@ -967,7 +966,7 @@ def test_sites_snapshot_merges_offers_updates_and_carries_forward_for_events(
 
     s1 = build_day(DAY1, tmp_path)
     sites1 = pd.read_parquet(s1.sites_path)
-    assert list(sites1.columns) == POINT_COLUMNS
+    assert list(sites1.columns) == SITES_SCHEMA.names
     assert set(sites1["offer_id"]) == {"stat-enbw", "stat-tesla"}
     enbw1 = sites1[sites1["offer_id"] == "stat-enbw"]
     tesla1 = sites1[sites1["offer_id"] == "stat-tesla"]
@@ -1183,3 +1182,116 @@ def test_last_built_day_not_updated_when_write_sites_fails(
         build_day(DAY1, tmp_path)
 
     assert read_last_built_day(tmp_path) is None
+
+
+def test_build_day_enriches_sites_with_ags_and_bnetza_register(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``build_day`` enriches ``afir_sites`` with AGS and BNetzA register links."""
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-enbw", "stat", "100"),
+        (FIXTURES / "stat_enbw_like.json").read_bytes(),
+        datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    tesla_text = (FIXTURES / "stat_tesla_like.json").read_text(encoding="utf-8")
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-tesla", "stat", "101"),
+        tesla_text.replace("DE*SYT", "DE*TSL").encode("utf-8"),
+        datetime(2026, 11, 30, 9, 0, 0, tzinfo=timezone.utc),
+    )
+
+    register = pd.DataFrame(
+        [
+            {
+                "ladestation_id": 9900123,
+                "ladepunkt_id": "9900123-0#CCS",
+                "BetreiberBereinigt": "EnBW mobility+ AG und Co. KG",
+                "Breitengrad": 48.77845,
+                "Laengengrad": 9.18001,
+                "PLZ": "70173",
+                "LadeleistungInKW": 300.0,
+            },
+            {
+                "ladestation_id": 9900123,
+                "ladepunkt_id": "9900123-1#Typ2",
+                "BetreiberBereinigt": "EnBW mobility+ AG und Co. KG",
+                "Breitengrad": 48.77845,
+                "Laengengrad": 9.18001,
+                "PLZ": "70173",
+                "LadeleistungInKW": 22.0,
+            },
+            {
+                "ladestation_id": 500777,
+                "ladepunkt_id": "500777-0#CCS",
+                "BetreiberBereinigt": "Tesla Germany GmbH",
+                "Breitengrad": 53.55118,
+                "Laengengrad": 9.99368,
+                "PLZ": "20095",
+                "LadeleistungInKW": 250.0,
+            },
+            {
+                "ladestation_id": 500777,
+                "ladepunkt_id": "500777-1#CCS",
+                "BetreiberBereinigt": "Tesla Germany GmbH",
+                "Breitengrad": 53.55118,
+                "Laengengrad": 9.99368,
+                "PLZ": "20095",
+                "LadeleistungInKW": 250.0,
+            },
+            {
+                "ladestation_id": 500777,
+                "ladepunkt_id": "500777-2#CCS",
+                "BetreiberBereinigt": "Tesla Germany GmbH",
+                "Breitengrad": 53.55118,
+                "Laengengrad": 9.99368,
+                "PLZ": "20095",
+                "LadeleistungInKW": 250.0,
+            },
+        ]
+    )
+    monkeypatch.setattr(build_day_mod, "load_bnetza_register", lambda: register)
+
+    summary = build_day(DAY1, tmp_path)
+    sites = pd.read_parquet(summary.sites_path)
+
+    enbw = sites[sites["offer_id"] == "stat-enbw"]
+    assert (enbw["ags"] == "08111").all()
+    assert (enbw["kreis"] == "Stuttgart").all()
+    assert (enbw["bundesland"] == "Baden-Württemberg").all()
+    assert (enbw["match_method"] == "station_id").all()
+    assert (enbw["bnetza_ladestation_id"] == "9900123").all()
+    assert set(enbw["bnetza_ladepunkt_id"]) == {"9900123-0#CCS", "9900123-1#Typ2"}
+
+    tesla = sites[sites["offer_id"] == "stat-tesla"]
+    assert (tesla["ags"] == "02000").all()
+    assert (tesla["kreis"] == "Hamburg").all()
+    assert (tesla["bundesland"] == "Hamburg").all()
+    assert (tesla["match_method"] == "coords").all()
+    assert (tesla["bnetza_ladestation_id"] == "500777").all()
+    assert tesla["bnetza_ladepunkt_id"].isna().all()
+    assert (tesla["match_distance_m"] < 20.0).all()
+
+
+def test_build_day_continues_with_ags_when_r2_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Unreachable R2 keeps BNetzA columns None while still populating AGS."""
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-enbw", "stat", "100"),
+        (FIXTURES / "stat_enbw_like.json").read_bytes(),
+        datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(build_day_mod, "load_bnetza_register", lambda: None)
+
+    summary = build_day(DAY1, tmp_path)
+    sites = pd.read_parquet(summary.sites_path)
+
+    assert (sites["ags"] == "08111").all()
+    assert (sites["bundesland"] == "Baden-Württemberg").all()
+    assert sites["bnetza_ladestation_id"].isna().all()
+    assert sites["bnetza_ladepunkt_id"].isna().all()
+    assert sites["match_method"].isna().all()
+    assert sites["match_distance_m"].isna().all()
