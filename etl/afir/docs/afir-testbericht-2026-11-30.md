@@ -60,6 +60,13 @@ Erkenntnisse:
 - Folgen für die Parser (#75, #81): EVSE-ID aus `externalIdentifier`, sonst aus `idG`, wenn es wie eine EVSE-ID aussieht (`^[A-Z]{2}\*`); Tarife auf Ladepunkt- **und** Stationsebene suchen; zeitabhängige Preise auswerten; Profilversion nur protokollieren, nicht prüfen. Verknüpfung mit dem BNetzA-Register (#86) braucht einen Ersatzweg (Koordinaten/Adresse), wenn `stationIdBNetzA` fehlt.
 - Die Rohprobe wird privat auf dem Betriebsrechner aufbewahrt.
 
+**Tesla dyn (Delta), 30.11.2026 23:52 Uhr:**
+- Erstes Paket (mit `If-Modified-Since` 1970): Snapshot, `codedExchangeProtocol = snapshotPull`, 57 KB gzip / 2,5 MB, `publicationTime` 08:00 UTC. Danach `deltaPull`-Pakete mit je einem Ladepunkt (~1,6 KB).
+- Status im Snapshot: 759 `available`, 103 `occupied`, 5 `outOfOrder`, **3.162 `unknown`** (78 %). Tesla nutzt `occupied` statt `charging`, entgegen dem Profil.
+- **Tesla liefert 1,8 Deltas pro Sekunde.** Ein Pull-Request dauert im Mittel 2,7 s (0,7–14 s), also etwa 0,4 Pakete pro Sekunde. **Per Pull ist der Rückstand nicht aufzuholen** (Faktor ~5), weil die Pakete eines Abos nacheinander abgeholt werden müssen. Der Puffer enthielt alle Deltas seit 08:00 UTC.
+- Folge: Für Anbieter mit vielen Deltas ist **Push** nötig (die Mobilithek schickt die Pakete selbst an einen Endpunkt auf dem Betriebsrechner). Pull reicht für Stammdaten und für Anbieter mit wenigen Änderungen. Das betrifft #68–#72 und die Architektur in #60.
+- `unknown` dominiert im Snapshot; ob die Deltas das auffüllen, muss eine längere Messung zeigen.
+
 ### 1.3 Offene Fragen für weitere Anbieter
 
 - Format (JSON oder XML) und Größe der Pakete je Betreiber
