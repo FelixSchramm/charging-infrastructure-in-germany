@@ -57,6 +57,7 @@ the write pattern matches [data-model.md](data-model.md).
 | `weather` | [ ] | [ ] | [ ] | |
 | `municipalities` | [ ] | [ ] | [ ] | |
 | `ev_stock` | [ ] | [ ] | [ ] | since 2026-11-30 one flat R2 object instead of Git |
+| `afir` | [ ] | [ ] | [ ] | on hal, not R2: `raw/` and `curated/` stay local, only serving files go to R2 `afir/` ([ADR deviation](adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi)); docs in place (#64), pipeline built in epic #60 |
 
 ## Phase 3 — App changes
 

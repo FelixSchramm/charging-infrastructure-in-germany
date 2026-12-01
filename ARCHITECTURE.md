@@ -11,6 +11,10 @@ not implemented yet. Rollout progress is tracked in
 [architecture-status.md](04_documents/architecture-status.md) — update it there when a step
 lands.
 
+The AFIR data (Mobilithek) is the exception: it is fetched and processed on the Raspberry
+Pi "hal" and only its serving files are uploaded to R2, see
+[ADR 0001, "Deviation: AFIR on the Raspberry Pi"](04_documents/adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi).
+
 ## Overview
 
 ```
