@@ -210,15 +210,12 @@ def test_points_without_events_or_without_a_valid_state_are_unknown_all_day():
     assert _minutes(_row(result)) == [0, 1440, 0, 0]
 
 
-def test_events_without_evse_and_outside_the_day_are_ignored():
-    """Only points with an EVSE ID count and only events of the day."""
+def test_events_without_evse_and_after_the_day_are_ignored():
+    """Only points with an EVSE ID count and no events after the day."""
     events = pd.concat(
         [
             _events((_at(DAY, 1), "occupied", "snapshot"), evse=None),
-            _events(
-                (_at(DAY, -1), "occupied", "delta"),
-                (_at(DAY, 24), "occupied", "delta"),
-            ),
+            _events((_at(DAY, 24), "occupied", "delta")),
         ]
     )
 
@@ -226,6 +223,96 @@ def test_events_without_evse_and_outside_the_day_are_ignored():
 
     assert result["evse_id"].tolist() == [EVSE]
     assert _minutes(_row(result)) == [0, 1440, 0, 0]
+
+
+def _package(kind: str, observed_at: pd.Timestamp, fetched_at: pd.Timestamp, status):
+    """Build one parsed dynamic package for point ``P1``.
+
+    :param kind: ``snapshot`` or ``delta``
+    :param observed_at: the point's ``lastUpdated``
+    :param fetched_at: receipt time of the package
+    :param status: raw DATEX II status
+    :return: ``(rows, package_info)`` like ``parse_dynamic``
+    """
+    rows = pd.DataFrame(
+        [
+            {
+                "offer_id": OFFER,
+                "refill_point_idg": "P1",
+                "raw_status": status,
+                "observed_at": observed_at,
+            }
+        ]
+    )
+    info = {
+        "exchange_kind": kind,
+        "fetched_at": fetched_at,
+        "payload_hash": f"{kind}-{fetched_at.isoformat()}",
+    }
+    return rows, info
+
+
+def _available_since_yesterday() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Return master data for point ``P1`` and a ``build_events`` carry-in.
+
+    :return: ``(sites, rates, carry)``; the carry is ``available`` and valid
+        since 20:00 on the previous day
+    """
+    sites = pd.DataFrame(
+        [{"offer_id": OFFER, "refill_point_idg": "P1", "evse_id": EVSE}]
+    )
+    rates = pd.DataFrame(columns=["offer_id", "refill_point_idg", "energy_rate_idg"])
+    evening = _at(DAY, -4)
+    snapshot = _package("snapshot", evening, evening, "available")
+    _, carry = build_events([snapshot], sites, rates, None)
+    return sites, rates, carry
+
+
+def test_change_from_before_midnight_fetched_after_it_counts_from_midnight():
+    """A delta fetched after midnight that reports an earlier change is not lost.
+
+    The previous day never saw the package, so the change sets the start state
+    and the day ends in the carry-out state.
+    """
+    sites, rates, carry = _available_since_yesterday()
+    late = _package(
+        "delta",
+        _at(DAY) - pd.Timedelta(seconds=10),
+        _at(DAY) + pd.Timedelta(seconds=30),
+        "charging",
+    )
+    events, carry_out = build_events([late], sites, rates, carry)
+
+    result = state_minutes(events, carry, _alive(), DAY)
+
+    assert carry_out["status_class"].tolist() == ["occupied"]
+    assert _minutes(_row(result)) == [1440, 0, 0, 0]
+
+
+def test_older_event_after_a_snapshot_keeps_the_event_order():
+    """A delta with an older ``ts`` than the snapshot before it still wins.
+
+    ``build_events`` moves a revalidating snapshot to its receipt time, so the
+    next delta can carry an earlier ``lastUpdated``.
+    """
+    sites, rates, carry = _available_since_yesterday()
+    gaps = pd.DataFrame(
+        {"offer_id": [OFFER], "gap_start": [_at(DAY, 8)], "gap_end": [_at(DAY, 9)]}
+    )
+    second = pd.Timedelta(seconds=1)
+    packages = [
+        _package("snapshot", _at(DAY, 7), _at(DAY, 9) + 5 * second, "available"),
+        _package("delta", _at(DAY, 9) + second, _at(DAY, 9) + 10 * second, "charging"),
+    ]
+    events, carry_out = build_events(packages, sites, rates, carry, gaps=gaps)
+
+    result = state_minutes(events, carry, _alive(), DAY)
+
+    assert events["ts"].is_monotonic_increasing is False
+    assert carry_out["status_class"].tolist() == ["occupied"]
+    # Available until the gap at 08:00, unknown until the snapshot at
+    # 09:00:05, occupied from then on.
+    assert _minutes(_row(result)) == [900, 480, 0, 60]
 
 
 def test_same_evse_in_two_offers_gets_a_row_per_offer():

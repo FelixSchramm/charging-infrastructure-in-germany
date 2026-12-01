@@ -111,9 +111,12 @@ def state_minutes(
       in between are ignored), or
     - the offer was not alive in that minute (#78).
 
-    Only points with an ``evse_id`` count and events outside the day are
-    ignored. A point appears if it has an event or a carry-in row; a point
-    known to neither has no row. A point is one ``evse_id`` of one offer.
+    Events of a point apply in their order in ``events``; one with an older
+    ``ts`` than its predecessor starts when the predecessor did, and one from
+    before the day sets the state at the start of the day. Only points with an
+    ``evse_id`` count and events after the day are ignored. A point appears if
+    it has an event or a carry-in row; a point known to neither has no row. A
+    point is one ``evse_id`` of one offer.
 
     :param events: ``build_events`` events with ``offer_id``, ``evse_id``,
         ``ts``, ``status_class`` and ``source``
@@ -134,12 +137,11 @@ def state_minutes(
     if carry_in is None:
         carry_in = pd.DataFrame(columns=[*_KEY, "status_class", "valid"])
     carried = carry_in[carry_in["evse_id"].notna()]
-    in_day = (
-        events["evse_id"].notna()
-        & (events["ts"] >= start)
-        & (events["ts"] < pd.Timestamp(end_utc))
-    )
-    changes = events.loc[in_day]
+    # Earlier events stay: a package fetched after midnight can report a change
+    # from before it, and only this day's run sees that package.
+    changes = events.loc[
+        events["evse_id"].notna() & (events["ts"] < pd.Timestamp(end_utc))
+    ]
     keys = pd.concat([changes[_KEY], carried[_KEY]]).drop_duplicates()
 
     changes = pd.DataFrame(
@@ -153,8 +155,12 @@ def state_minutes(
     )
     timeline = pd.concat([_initial_rows(keys, carried), changes], ignore_index=True)
     timeline["valid"] = timeline["valid"].astype("boolean")
-    # Stable, so an event exactly at the start of the day follows its initial row.
-    timeline = timeline.sort_values([*_KEY, "t"], kind="stable", ignore_index=True)
+    # Keep the event order of each point, as build_events applied it: an event
+    # with an older ``ts`` (e.g. after a revalidating snapshot) starts when its
+    # predecessor did, and one from before the day starts at midnight. So the
+    # day ends in the same state as the carry-out.
+    timeline = timeline.sort_values(_KEY, kind="stable", ignore_index=True)
+    timeline["t"] = timeline.groupby(_KEY, sort=False)["t"].cummax()
     by_point = timeline.groupby(_KEY, sort=False)
     timeline["valid"] = by_point["valid"].ffill().astype(bool)
     timeline["end"] = by_point["t"].shift(-1).fillna(day_ns).astype("int64")
