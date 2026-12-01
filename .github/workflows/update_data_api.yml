@@ -2,10 +2,10 @@ name: Tägliches Daten-Update (offizielle API)
 
 on:
   schedule:
-    # Versetzt zum monatlichen XLSX-Job (0 6 5 * *): am 5. laufen beide Workflows,
-    # und beide committen dieselben zwei Dateien — der Abstand verhindert, dass sie
-    # sich beim pull --rebase/push in die Quere kommen. Nicht zur vollen Stunde,
-    # weil GitHub die Cron-Ausführung dort stärker verzögert.
+    # Versetzt zum monatlichen XLSX-Job (0 6 5 * *): am 5. laufen beide Workflows
+    # und überschreiben dieselbe Datei in R2 — der Abstand verhindert, dass sie
+    # gleichzeitig schreiben. Nicht zur vollen Stunde, weil GitHub die
+    # Cron-Ausführung dort stärker verzögert.
     - cron: '20 7 * * *'    # täglich 07:20 UTC
   workflow_dispatch:        # manuell auslösbar über GitHub UI
 
@@ -13,7 +13,8 @@ jobs:
   update:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      actions: write  # für den Keepalive-Schritt unten
 
     steps:
       - uses: actions/checkout@v4
@@ -25,19 +26,26 @@ jobs:
       - name: Dependencies installieren
         run: uv sync
 
-      # Kein Token/Secret: der Endpunkt braucht laut Spec und Live-Test keine Auth.
-      # Der Lauf schlägt fehl, wenn die BNetzA den Export des Tages noch nicht
-      # bereitgestellt hat (HTTP 404 -> Exit-Code 1). Das ist gewollt: kein Erfolg,
-      # kein Commit — der letzte gute Stand bleibt unangetastet.
-      - name: Daten aktualisieren
+      # Der BNetzA-Endpunkt braucht laut Spec und Live-Test keine Auth; die
+      # Secrets sind nur für R2. Der Lauf schlägt fehl, wenn die BNetzA den Export
+      # des Tages noch nicht bereitgestellt hat (HTTP 404 -> Exit-Code 1). Das ist
+      # gewollt: kein Erfolg, kein Upload — der letzte gute Stand bleibt in R2.
+      - name: Daten aktualisieren und nach R2 schreiben
         run: uv run python etl/bnetza/update_data_official.py
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Änderungen committen
+      # Ohne Daten-Commits gäbe es keine Repo-Aktivität mehr, und GitHub schaltet
+      # Cron-Workflows in öffentlichen Repos nach 60 Tagen Inaktivität ab. Das
+      # erneute Aktivieren über die API setzt diese Frist zurück.
+      - name: Cron-Workflows aktiv halten
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add 02_data/03_computed_data/combined_ladestation_ladepunkt.parquet 01_app/_data_version.py
-          DATENSTAND=$(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' 01_app/_data_version.py || date +%Y-%m-%d)
-          git diff --staged --quiet || git commit -m "chore: Daten-Update (API) Datenstand $DATENSTAND"
-          git pull --rebase origin main
-          git push
+          for wf in update_data_api.yml update_data.yml update_kba_data.yml; do
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/$wf/enable"
+          done

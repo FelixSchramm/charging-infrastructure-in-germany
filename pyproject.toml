@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "boto3>=1.44.15",
     "duckdb>=1.5.4",
     "folium>=0.20.0",
     "geopandas>=1.1.3",

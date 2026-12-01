@@ -8,8 +8,9 @@ Tracks implementation progress of the target architecture described in
 **Update this file whenever a step below is completed.** That is what keeps it authoritative.
 Don't duplicate research results here — link to [open-questions.md](open-questions.md) instead.
 
-- **Last updated:** 2026-08-01
-- **Overall status:** Not started — target state only, nothing below is implemented yet.
+- **Last updated:** 2026-11-30
+- **Overall status:** Interim step — parquet files moved from Git to R2 (flat object keys,
+  overwrite on every run, see `etl/r2_storage.md`). The layered model is not started.
 
 ## Definition of done
 
@@ -50,12 +51,12 @@ the write pattern matches [data-model.md](data-model.md).
 
 | Dataset | raw/ | curated/ | serving/ | Notes |
 | --- | --- | --- | --- | --- |
-| `charging_points` | [ ] | [ ] | [ ] | daily BNetzA API fetch live since 2026-08 (parquet-in-Git, not R2) — see note below |
+| `charging_points` | [ ] | [ ] | [ ] | daily BNetzA API fetch live since 2026-08; since 2026-11-30 one flat R2 object instead of Git (not yet `serving/`) |
 | `sessions` | [ ] | [ ] | [ ] | blocked on OQ-2 |
 | `truck_charging` | [ ] | [ ] | [ ] | |
 | `weather` | [ ] | [ ] | [ ] | |
 | `municipalities` | [ ] | [ ] | [ ] | |
-| `ev_stock` | [ ] | [ ] | [ ] | |
+| `ev_stock` | [ ] | [ ] | [ ] | since 2026-11-30 one flat R2 object instead of Git |
 
 ## Phase 3 — App changes
 

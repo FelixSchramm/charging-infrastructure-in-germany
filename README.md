@@ -29,21 +29,21 @@ The project follows a clear and professional folder structure for organization a
 │   ├── config.py                  # Page config, colours, constants
 │   ├── data_loading.py            # Cached data loaders
 │   ├── filters.py                 # Sidebar filters + application
-│   ├── sections/                  # One module per dashboard section
-│   └── _data_version.py           # LAST_UPDATED stamp, bumped by the CI workflows
+│   └── sections/                  # One module per dashboard section
 ├── 02_data/
 │   ├── 01_original_data/          # Original take-home CSVs from the charging register
 │   │   ├── ladestationFactTable.csv
 │   │   └── ladepunktFactTable.csv
 │   ├── 02_meta_data/              # Geospatial data and other metadata (VG250_KRS Shapefile)
-│   └── 03_computed_data/          # Processed parquet files read by the app
+│   └── 03_computed_data/          # Local scratch only; the app reads from Cloudflare R2
 │       ├── combined_ladestation_ladepunkt.parquet
 │       └── kba_ev_bestand.parquet
 ├── etl/
 │   ├── afir/                     # Mobilithek pipeline and provider field reports
 │   ├── bnetza/                   # Daily API, monthly XLSX and source measurement
 │   ├── kba/                      # EV-stock pipeline
-│   └── obelis/                   # Charging-session aggregation
+│   ├── obelis/                   # Charging-session aggregation
+│   └── r2_storage.py             # Shared R2 read/overwrite helper
 ├── scripts/                       # Compatibility entry points for existing commands
 ├── 03_notebooks/                  # Optional: For initial data analysis and prototyping
 ├── 04_documents/                  # Optional: For documentation or reports
@@ -68,9 +68,10 @@ The project follows a clear and professional folder structure for organization a
 The [AFIR pipeline](etl/afir/README.md) is being prepared for local operation. Its field reports and public deployment templates live alongside the source.
 
 Both BNetzA pipelines assign district codes (AGS) via the VG250 shapefile and
-write `02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` and
-the data date in `01_app/_data_version.py`. KBA writes
-`02_data/03_computed_data/kba_ev_bestand.parquet`.
+overwrite `bnetza/combined_ladestation_ladepunkt.parquet` in the Cloudflare R2 bucket `charging-infrastructure`, with
+the data date as object metadata. KBA overwrites `kba/kba_ev_bestand.parquet` there. `afir/` is reserved for the AFIR pipeline (epic #60).
+An upload only happens if the new data passes the plausibility checks (see
+[`etl/r2_storage.md`](etl/r2_storage.md)).
 
 The scheduled workflows can also be started in **GitHub Actions → Run workflow**.
 To run a pipeline locally, use `uv run python <entry-point>` from the repository
@@ -79,29 +80,18 @@ a source on demand.
 
 ## Where the data lives
 
-> **In transition.** The pipeline currently commits the resulting `.parquet` files directly
-> into Git, which was a reasonable choice while updates were monthly and files were ~7 MB.
-> With the move to a daily BNetzA REST API and additional datasets — including charging
-> sessions in the multi-gigabyte range — that no longer holds: parquet does not delta-compress,
-> so daily commits would add several GB of Git history per year, and a 5 GB dataset cannot be
-> committed at all (GitHub blocks files over 100 MB).
->
-> The target architecture moves the data to **Cloudflare R2**, with a layered model
-> (`raw/` → `curated/` → `serving/`), pre-computed aggregates for the dashboard, and DuckDB
-> over HTTP range requests for drill-down. A small `02_data/manifest.json` stays in Git as the
-> control plane: it triggers the Streamlit redeploy, serves as the cache key, and keeps the
-> scheduled workflow from being auto-disabled after 60 days of no commits.
->
-> The reasoning, the alternatives considered (GitHub Releases, Git LFS, S3, GCS, Supabase,
-> B2, MotherDuck, Neon) and their free-tier conditions are documented in
-> [`04_documents/adr/0001-data-storage-and-query-layer.md`](04_documents/adr/0001-data-storage-and-query-layer.md).
-> The target design is in [`ARCHITECTURE.md`](ARCHITECTURE.md),
-> the per-dataset rules in [`04_documents/data-model.md`](04_documents/data-model.md).
->
-> **Not yet implemented.** Three things are being measured first — real API response size, the
-> retention question on the session data, and DuckDB/R2 compatibility — see
-> [`04_documents/open-questions.md`](04_documents/open-questions.md). Until then the pipeline
-> keeps working as described above.
+The parquet files are **not** stored in Git. The ETL scripts overwrite them in a
+**Cloudflare R2** bucket under fixed object names, and the dashboard reads them from there
+(`boto3`, cached for one hour). Nothing accumulates: each upload replaces the previous file,
+and an upload only happens after the plausibility checks pass, so a broken run never replaces
+good data. Details, credentials and the overwrite concept: [`etl/r2_storage.md`](etl/r2_storage.md).
+
+Because the workflows no longer commit, the daily workflow re-enables the scheduled workflows
+via the GitHub API, so GitHub does not disable them after 60 days without repository activity.
+
+The longer-term target (layered `raw/` → `curated/` → `serving/`, DuckDB drill-down) is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md) and
+[`04_documents/adr/0001-data-storage-and-query-layer.md`](04_documents/adr/0001-data-storage-and-query-layer.md).
 
 ## How to Run the Project
 
@@ -114,5 +104,8 @@ This project uses [**uv**](https://docs.astral.sh/uv/) for dependency management
 2.  **Install dependencies** (uv creates the `.venv/` automatically from `pyproject.toml` / `uv.lock`):
     `uv sync`
 
-3.  **Start the dashboard:**
-    `uv run streamlit run 01_app/app.py`
+3.  **Add R2 credentials:** create a `.env` with `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`
+    and `R2_SECRET_ACCESS_KEY` (see [`etl/r2_storage.md`](etl/r2_storage.md)).
+
+4.  **Start the dashboard:**
+    `uv run --env-file .env streamlit run 01_app/app.py`

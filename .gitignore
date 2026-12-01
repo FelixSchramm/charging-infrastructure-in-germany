@@ -8,6 +8,8 @@ __pycache__/
 # Data
 02_data/01_original_data/
 02_data/03_computed_data/*.csv
+# Pipeline output lives in Cloudflare R2 (etl/r2_storage.md)
+02_data/03_computed_data/*.parquet
 
 # Notebooks output
 03_notebooks/*.html

@@ -4,8 +4,10 @@ Target state for the data pipeline and dashboard. See
 [ADR 0001](04_documents/adr/0001-data-storage-and-query-layer.md) for why these choices were made,
 and [data-model.md](04_documents/data-model.md) for the per-dataset schema and partitioning rules.
 
-**Status: target state, not yet implemented.** The current pipeline still commits parquet
-files into the repository (see `README.md`). Rollout progress is tracked in
+**Status: target state, partly implemented.** Since 2026-11-30 the parquet files are no
+longer committed: the ETL overwrites them in R2 under fixed object names and the app reads
+them from there (see `etl/r2_storage.md`). The layered model and the manifest below are
+not implemented yet. Rollout progress is tracked in
 [architecture-status.md](04_documents/architecture-status.md) — update it there when a step
 lands.
 

@@ -9,7 +9,7 @@ jobs:
   update:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
@@ -21,15 +21,10 @@ jobs:
       - name: Dependencies installieren
         run: uv sync
 
-      - name: KBA-Daten aktualisieren
+      - name: KBA-Daten aktualisieren und nach R2 schreiben
         run: uv run python etl/kba/update_kba_data.py
-
-      - name: Änderungen committen
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "LAST_UPDATED = \"$(date +%Y-%m)\"" > 01_app/_data_version.py
-          git add 02_data/03_computed_data/kba_ev_bestand.parquet 01_app/_data_version.py
-          git diff --staged --quiet || git commit -m "chore: jährliches KBA EV-Bestand Update $(date +%Y)"
-          git pull --rebase origin main
-          git push
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

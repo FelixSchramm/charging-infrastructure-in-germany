@@ -34,13 +34,13 @@ _TAB_STYLE = """
     </style>
 """
 
-df, gdf_districts, df_kba = load_all()
+df, datenstand, gdf_districts, df_kba = load_all()
 
 if df is not None:
     filters = render_sidebar(df)
 
     # Titel und Datenstand bleiben ueber den Tabs immer sichtbar.
-    render_header(df, df_kba)
+    render_header(df, df_kba, datenstand)
 
     if not filters.leistungstypen:
         st.warning(

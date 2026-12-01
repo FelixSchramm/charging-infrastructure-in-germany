@@ -22,9 +22,15 @@ Es gibt zwei Wege, an die BNetzA-Ladesäulendaten zu kommen:
 | Form der Rohdaten | flache Tabelle mit breiten Spalten | verschachtelter Baum |
 | Status | produktiv (Workflow `update_data.yml`) | produktiv (Workflow `update_data_api.yml`) |
 
-Beide schreiben **dasselbe Zielschema an dieselben Pfade**
-(`02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` und
-`01_app/_data_version.py`). Das ist Absicht: die App muss nicht wissen, aus
+> **Stand 2026-11-30:** Die Daten liegen nicht mehr im Git, sondern in Cloudflare R2
+> (siehe `etl/r2_storage.md`). `OUT_PATH` und `_data_version.py` gibt es nicht mehr: der
+> letzte Stand kommt per `read_parquet(CHARGING_KEY)` aus R2, `save_output` überschreibt
+> die Datei dort und hängt den Datenstand als Metadatum an. Abschnitte weiter unten, die
+> von Pfaden und Commits sprechen, beschreiben den früheren Zustand.
+
+Beide schreiben **dasselbe Zielschema an dasselbe Ziel**
+(früher `02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` und
+`01_app/_data_version.py`, heute dasselbe Objekt in R2). Das ist Absicht: die App muss nicht wissen, aus
 welcher Quelle die Daten kamen. Man kann die Quelle austauschen, ohne eine Zeile
 im Dashboard anzufassen.
 

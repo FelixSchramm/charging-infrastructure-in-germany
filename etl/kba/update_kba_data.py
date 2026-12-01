@@ -1,13 +1,19 @@
+import sys
 import requests
 import pandas as pd
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    # Run as a plain script (python etl/kba/update_kba_data.py): the repo root is
+    # not on sys.path yet, but the shared R2 helper lives in the etl package.
+    sys.path.insert(0, str(REPO_ROOT))
+from etl.r2_storage import KBA_KEY, read_parquet, write_parquet
+
 KBA_API_URL = (
     "https://services-eu1.arcgis.com/U09msXRZoxesNntH/arcgis/rest/services/"
     "FZ%20Pkw%20mit%20Elektroantrieb%20Zulassungsbezirk/FeatureServer/0/query"
 )
-OUT_PATH = REPO_ROOT / "02_data/03_computed_data/kba_ev_bestand.parquet"
 
 
 def _get_latest_berichtszeitpunkt() -> str:
@@ -63,9 +69,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
 def main():
     df_raw = download_kba()
     df = transform(df_raw)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(OUT_PATH, index=False)
-    print(f"Gespeichert: {OUT_PATH}")
+    write_parquet(df, KBA_KEY, read_parquet(KBA_KEY), "AGS")
 
 
 if __name__ == "__main__":
