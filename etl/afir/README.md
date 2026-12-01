@@ -293,6 +293,17 @@ Das Abdeckungsmodul liest das Abrufprotokoll (#71, einschließlich der Herzschl�
 - **Kettenbrüche (`gaps`):** Als Lücke gelten (1) zusammenhängende Ausfälle **strikt länger** als `AFIR_CURSOR_MAX_AGE_MIN` (Standard 60 Minuten, gelesen über `load_config()` oder optional per Parameter überschreibbar) als `[erste Ausfallminute, letzte Ausfallminute + 1 min]` sowie (2) jeder Durchgang mit `reset = True` als Zeitmarke `[run_at, run_at]`. Überlappende oder direkt aneinandergrenzende Lücken desselben Angebots werden zusammengeführt.
 - **Nur dynamische Angebote:** Einträge mit `kind == "stat"` werden ignoriert, da statische Abos nur stündlich abgefragt werden und keine Status-Deltakette führen. Einträge außerhalb des Tages oder mit fehlendem bzw. zeitzonenlosem `run_at` werden übersprungen (letztere mit `WARNING`).
 
+## Ereignisse und Endstand (`events.py`)
+
+`build_events(packages, sites, rates, carry_in, *, gaps=None)` verarbeitet die Ergebnisse von `parse_dynamic` in Rohdatenreihenfolge und liefert `(events, carry_out)`. `sites` und `rates` stammen aus `parse_static`. `carry_in` ist der Endstand des Vortages oder `None` beim ersten Lauf. `gaps` nimmt die Intervalle aus `coverage.gaps` entgegen.
+
+Beide Tabellen enthalten `evse_id`, `refill_point_idg`, `offer_id`, `ts` (UTC), `status_class`, `raw_status`, `price_kwh`, `price_minute`, `price_session` und `currency`. Ein Event trägt zusätzlich `source` (`snapshot`, `delta` oder `gap`). Der Endstand enthält je dynamischem Angebot und Ladepunkt eine Zeile mit `valid` und kann direkt als `carry_in` übergeben werden.
+
+- Ein Snapshot setzt `valid = True` für die enthaltenen Ladepunkte. Ein Delta schreibt die enthaltenen Werte mit der bisherigen Gültigkeit fort. Ohne Carry-in startet ein per Delta beobachteter Ladepunkt mit `valid = False`. Änderungen an Statusklasse, Preisbetrag oder Währung erzeugen Events. Wechsel innerhalb einer Statusklasse aktualisieren den Rohstatus im Endstand. Identische geparste Pakete werden innerhalb derselben Kette einmal verarbeitet.
+- Am Lückenbeginn setzt ein `gap`-Event jeden bekannten Ladepunkt des Angebots auf `unknown` und `valid = False`. Der nächste Snapshot markiert die enthaltenen Punkte bei Eingang wieder als gültig und erzeugt dafür jeweils ein Event. `package_info["fetched_at"]` aus dem Rohpaket ordnet das Paket relativ zum Lückenbeginn ein. Als Ersatz dienen `publication_time` und danach die späteste `observed_at` des Pakets.
+- Die EVSE-ID wird über die Ladepunkt-ID aufgelöst. Bei getrennten statischen und dynamischen Angeboten genügt eine eindeutige ID über die statischen Angebote hinweg. Bei mehrfach vergebener ID entscheidet die Angebotskennung. Fehlende Stammdaten ergeben `evse_id = None`. Das Modul zählt solche beobachteten Ladepunkte im Log je Angebot.
+- Pro Ladepunkt liefert der erste Ad-hoc-Tarif aus den Stammdaten den Anfangspreis. Mehrere Zeilen desselben Tarifs liefern einen Anfangswert für Komponenten, deren Werte übereinstimmen. `energyRateUpdate` ergänzt die gelieferten Felder über die zugehörige `energy_rate_idg`. Eine reine Preisänderung erhält die Publikationszeit, mit `observed_at` als Ersatz. Statusänderungen verwenden `observed_at`.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
