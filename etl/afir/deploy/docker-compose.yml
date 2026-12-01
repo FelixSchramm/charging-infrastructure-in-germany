@@ -15,6 +15,7 @@ services:
       AFIR_BASE_URL: "${AFIR_BASE_URL:-https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3}"
       AFIR_POLL_SECONDS: "${AFIR_POLL_SECONDS:-30}"
       AFIR_MAX_PACKAGES_PER_DRAIN: "${AFIR_MAX_PACKAGES_PER_DRAIN:-500}"
+      AFIR_CURSOR_MAX_AGE_MIN: "${AFIR_CURSOR_MAX_AGE_MIN:-60}"
     volumes:
       - "${AFIR_HOST_DATA_DIR:?Set AFIR_HOST_DATA_DIR in .env}:/data"
       - "${AFIR_HOST_SECRETS_DIR:?Set AFIR_HOST_SECRETS_DIR in .env}:/secrets:ro"
