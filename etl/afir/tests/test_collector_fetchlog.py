@@ -201,3 +201,24 @@ def test_invalid_line_in_the_middle_does_not_hide_later_runs(
 def test_missing_file_raises_oserror(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         list(iter_fetchlog(tmp_path / "missing.jsonl"))
+
+
+def test_first_run_after_a_torn_line_is_lost_with_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The torn line has no line break, so the next append continues it. Both
+    # runs are lost (counted as outage); the run after them reads normally.
+    path = append_fetchlog(tmp_path, RUN_AT, [_result()])
+    with path.open("ab") as handle:
+        handle.write(b'{"run_at": "2026-12-01T08:16:00.250+00:00", "resu')
+    append_fetchlog(tmp_path, RUN_AT + timedelta(seconds=60), [_result()])
+    append_fetchlog(tmp_path, RUN_AT + timedelta(seconds=90), [_result()])
+
+    with caplog.at_level(logging.WARNING):
+        runs = list(iter_fetchlog(path))
+
+    assert [run["run_at"] for run in runs] == [
+        "2026-12-01T08:15:30.250+00:00",
+        "2026-12-01T08:17:00.250+00:00",
+    ]
+    assert caplog.text.count("truncated or invalid line") == 1

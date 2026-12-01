@@ -132,6 +132,44 @@ Jedes Paket wird als **eigenes gzip-Member** angehängt; eine gzip-Datei mit meh
 
 **Reihenfolge für die Abrufschleife (#72):** erst `append_raw`, danach `save_cursor` (#69). Die inhaltsbasierte Duplikaterkennung für Anbieter ohne ETag (Hintergrund von #69) ist nicht Teil dieses Moduls.
 
+## Abrufprotokoll (`collector/fetchlog.py`)
+
+Die Aufbereitung muss einen Ausfall (Strom, Internet, Mobilithek) von „frei“ unterscheiden (Datenabdeckung) und Unterbrechungen der Delta-Kette erkennen. Dafür schreibt die Abrufschleife (#72) **eine Zeile je Durchgang** in eine Stundendatei:
+
+```text
+<Datenverzeichnis>/raw/afir/fetchlog/date=<YYYY-MM-DD>/<HH>Z.jsonl
+```
+
+Datum und Stunde sind der Beginn des Durchgangs (`run_at`) in **UTC**. Die Datei ist unkomprimiert, damit sie sich mit `tail` und `grep` lesen lässt (etwa 2 Zeilen pro Minute). Eine Zeile sieht so aus (hier umbrochen):
+
+```json
+{"run_at": "2026-12-01T08:15:30.250+00:00", "results": [
+  {"offer_id": "offer-a", "subscription_id": "101", "kind": "dyn", "packages": 3,
+   "final_outcome": "not_modified", "reset": false, "http_status": 304,
+   "last_modified": "Mon, 30 Nov 2026 08:00:17 GMT", "bytes": 4210, "error": null}]}
+```
+
+| Feld je Abo | Inhalt |
+|---|---|
+| `offer_id`, `subscription_id`, `kind` | wie in der Abo-Liste (das Protokoll bleibt im privaten Datenverzeichnis) |
+| `packages` | Anzahl der in diesem Durchgang gespeicherten `data`-Pakete |
+| `final_outcome` | Ende des Abrufs: `not_modified` (304), `empty` (204), `unavailable` (404), `error` oder `limit` |
+| `reset` | `true`, wenn vor diesem Durchgang ein veralteter Zeiger verworfen wurde (`reset` aus `load_cursor`, #69) |
+| `http_status` | Status der letzten Anfrage, `null` ohne Antwort |
+| `last_modified` | `Last-Modified` des zuletzt gespeicherten Pakets, `null` wenn keines gespeichert wurde |
+| `bytes` | Summe der gespeicherten Paketgrößen (`len(result.body)`, unkomprimiert) |
+| `error` | kurze Ursache bei `unavailable`/`error` (`FetchResult.message`, enthält nie die URL), sonst `null` |
+
+`limit` heißt: `AFIR_MAX_PACKAGES_PER_DRAIN` wurde erreicht, bevor die API mit 304 antwortete. Im Puffer der Mobilithek liegen noch Pakete (Rückstand), der nächste Durchgang holt weiter. Zeiträume ohne Protokollzeile (Pi aus, Collector gestoppt) gelten in der Aufbereitung automatisch als Ausfall. Ein Durchgang ohne Abos schreibt trotzdem eine Zeile mit leerer `results`-Liste: der Collector lief, es gab nur nichts abzufragen.
+
+| Funktion | Zweck |
+|---|---|
+| `FetchLogResult(offer_id, subscription_id, kind, final_outcome, packages=0, reset=False, http_status=None, last_modified=None, bytes=0, error=None)` | ein Eintrag von `results`; ein unbekanntes `final_outcome` löst `ValueError` aus |
+| `append_fetchlog(data_dir, run_at, results)` | hängt die Zeile eines Durchgangs an die Stundendatei an und liefert deren Pfad. `run_at` muss eine Zeitzone haben (sonst `ValueError`) |
+| `iter_fetchlog(path)` | liefert die Zeilen einer Stundendatei als Dictionaries (`run_at`, `results`) in Schreibreihenfolge |
+
+Die Zeile wird mit einem einzigen `write` angehängt, danach folgen `flush` und `os.fsync`. Schreibfehler (`OSError`) werden nicht verschluckt. Nach einem Stromausfall kann die letzte Zeile abgeschnitten sein: `iter_fetchlog` überspringt sie und jede Zeile, die kein JSON-Objekt ist, mit einer Warnung und liest danach weiter (anders als bei den gzip-Rohdaten hängt eine kaputte Zeile die folgenden nicht mit ab). Ohne Zeilenende wird der erste Durchgang nach dem Neustart an die abgeschnittene Zeile angehängt und geht mit ihr verloren; erst die Zeilen danach sind wieder lesbar. Beide Durchgänge zählen in der Aufbereitung als Ausfall, das ist die vorsichtige Lesart (der Stromausfall war ohnehin einer).
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
