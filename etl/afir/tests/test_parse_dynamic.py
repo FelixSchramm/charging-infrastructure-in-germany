@@ -93,6 +93,7 @@ def test_parse_dynamic_snapshot_fixture(caplog):
     assert len(df) == 4
     assert info["exchange_kind"] == "snapshot"
     assert info["publication_time"] == pd.Timestamp("2026-11-30T22:30:00Z")
+    assert info["table_references"] == ("a0000000-0000-4000-8000-000000000001",)
     assert "modelBaseVersionG=3" in caplog.text
     assert "profileVersionG=01-00-00" in caplog.text
 
@@ -277,11 +278,13 @@ def test_parse_dynamic_raw_storage_roundtrip(tmp_path):
     records = list(iter_raw(written.path))
     assert len(records) == 1
     body_bytes = records[0]["body"].encode("utf-8", "surrogateescape")
+    fetched_at = pd.Timestamp(records[0]["fetched_at"])
     df, info = parse_dynamic(
-        load_payload(body_bytes), offer_id="offer-dyn", fetched_at=FETCHED_AT
+        load_payload(body_bytes), offer_id="offer-dyn", fetched_at=fetched_at
     )
     assert len(df) == 4
     assert info["exchange_kind"] == "snapshot"
+    assert info["fetched_at"] == fetched_at
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +548,9 @@ def test_empty_or_static_payload_returns_empty_df_with_schema(caplog):
     assert list(df_empty.columns) == STATUS_COLUMNS
     assert df_empty["price_kwh"].dtype == "float64"
     assert str(df_empty["observed_at"].dtype) == "datetime64[ns, UTC]"
-    assert info_empty == {"exchange_kind": "unknown", "publication_time": None}
+    assert info_empty["exchange_kind"] == "unknown"
+    assert info_empty["publication_time"] is None
+    assert info_empty["fetched_at"] == FETCHED_AT
 
     caplog.clear()
     stat_doc = load_payload(FIXTURES / "stat_small.json")
@@ -601,10 +606,8 @@ def test_empty_sites_unknown_wrapper_and_fallback_shapes(caplog):
     assert list(df_empty.columns) == STATUS_COLUMNS
     assert df_empty["price_kwh"].dtype == "float64"
     assert str(df_empty["observed_at"].dtype) == "datetime64[ns, UTC]"
-    assert info_empty == {
-        "exchange_kind": "delta",
-        "publication_time": pd.Timestamp("2026-11-30T22:30:00Z"),
-    }
+    assert info_empty["exchange_kind"] == "delta"
+    assert info_empty["publication_time"] == pd.Timestamp("2026-11-30T22:30:00Z")
 
     # 2. Unrecognized refillPointStatus wrapper is skipped while valid sibling parses.
     doc_mixed_wrappers = _wrap_status(

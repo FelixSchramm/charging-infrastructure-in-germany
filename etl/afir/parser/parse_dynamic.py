@@ -8,8 +8,10 @@ static master data (#75).
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any
 
 import pandas as pd
@@ -250,11 +252,12 @@ def parse_dynamic(
 
     :param payload: parsed dynamic DATEX II JSON dictionary
     :param offer_id: offer identifier attached to every output row
-    :param fetched_at: timezone-aware fetch or receive timestamp (fallback for
-        ``observed_at`` when point, station, and publication lack timestamps)
+    :param fetched_at: timezone-aware fetch or receive timestamp from the raw
+        record, also used as the last fallback for ``observed_at``
     :return: tuple ``(status_df, package_info)`` where ``package_info`` has
         ``exchange_kind`` (``"snapshot"``, ``"delta"``, or ``"unknown"``) and
-        ``publication_time`` (UTC :class:`pandas.Timestamp` or ``None``)
+        ``publication_time`` (UTC :class:`pandas.Timestamp` or ``None``),
+        ``fetched_at`` (UTC), ``payload_hash``, and ``table_references`` (IDs)
     :raises TypeError: if ``payload`` is not a dict or ``fetched_at`` is not a
         :class:`datetime.datetime`
     :raises ValueError: if ``fetched_at`` is timezone-naive
@@ -269,18 +272,24 @@ def parse_dynamic(
         raise ValueError("fetched_at must be timezone-aware")
 
     fetched_utc = pd.Timestamp(fetched_at.astimezone(timezone.utc))
-    exchange_kind = _extract_exchange_kind(payload, offer_id)
+    # Hash the payload before adding receipt time to any observations.
+    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    package_info: dict[str, Any] = {
+        "exchange_kind": _extract_exchange_kind(payload, offer_id),
+        "publication_time": None,
+        "fetched_at": fetched_utc,
+        "payload_hash": sha256(payload_json.encode()).hexdigest(),
+        "table_references": (),
+    }
     publication_time: pd.Timestamp | None = None
 
     payload_objs = _iter_status_payload_objects(payload)
     if not payload_objs:
         logger.warning("No dynamic payload root found for offer_id=%s", offer_id)
-        return _empty_status_df(), {
-            "exchange_kind": exchange_kind,
-            "publication_time": None,
-        }
+        return _empty_status_df(), package_info
 
     rows: list[dict[str, Any]] = []
+    table_references: set[str] = set()
 
     for payload_obj in payload_objs:
         logger.info(
@@ -300,6 +309,10 @@ def parse_dynamic(
         )
         if publication_time is None and pub_time is not None:
             publication_time = pub_time
+        for reference in _as_list(publication.get("tableReference")):
+            table_id = _non_empty_str(_as_dict(reference).get("idG"))
+            if table_id is not None:
+                table_references.add(table_id)
 
         for site in _as_list(publication.get("energyInfrastructureSiteStatus")):
             site_dict = _as_dict(site)
@@ -372,8 +385,6 @@ def parse_dynamic(
     else:
         df = _empty_status_df()
 
-    package_info = {
-        "exchange_kind": exchange_kind,
-        "publication_time": publication_time,
-    }
+    package_info["publication_time"] = publication_time
+    package_info["table_references"] = tuple(sorted(table_references))
     return df, package_info

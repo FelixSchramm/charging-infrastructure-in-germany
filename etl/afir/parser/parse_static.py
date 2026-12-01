@@ -25,6 +25,7 @@ _NUMERIC_RE = re.compile(r"[0-9]+")
 
 POINT_COLUMNS = [
     "offer_id",
+    "table_idg",
     "site_idg",
     "station_idg",
     "refill_point_idg",
@@ -711,7 +712,7 @@ def parse_static(
 
     :param payload: parsed static DATEX II JSON dictionary
     :param offer_id: offer identifier attached to every output row
-    :return: tuple ``(points_df, tariffs_df)``
+    :return: tuple ``(points_df, tariffs_df)``, with table IDs on the point rows
     """
     if not isinstance(payload, dict):
         raise TypeError(f"payload must be a dict, got {type(payload).__name__}")
@@ -736,7 +737,9 @@ def parse_static(
             payload_obj.get("aegiEnergyInfrastructureTablePublication")
         )
         for table in _as_list(publication.get("energyInfrastructureTable")):
-            for site in _as_list(_as_dict(table).get("energyInfrastructureSite")):
+            table_dict = _as_dict(table)
+            table_idg = _non_empty_str(table_dict.get("idG"))
+            for site in _as_list(table_dict.get("energyInfrastructureSite")):
                 site_dict = _as_dict(site)
                 site_idg = _non_empty_str(site_dict.get("idG"))
                 site_coords = _extract_coords(site_dict)
@@ -772,6 +775,7 @@ def parse_static(
                         point_rows.append(
                             {
                                 "offer_id": offer_id,
+                                "table_idg": table_idg,
                                 "site_idg": site_idg,
                                 "station_idg": station_idg,
                                 "refill_point_idg": refill_point_idg,
