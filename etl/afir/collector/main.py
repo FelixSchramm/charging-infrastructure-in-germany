@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 from collections.abc import Sequence
 from pathlib import Path
 
-DEFAULT_DATA_DIR = Path("/data")
+from etl.afir.collector.config import ConfigError, load_config
 
 logger = logging.getLogger(__name__)
 
@@ -46,19 +45,14 @@ def resolve_data_dir(cli_data_dir: Path | None) -> Path:
     :param cli_data_dir: value passed via ``--data-dir``, or ``None``
     :return: resolved data directory path
     """
-    if cli_data_dir is not None:
-        return cli_data_dir
-    env_value = os.environ.get("AFIR_DATA_DIR", "").strip()
-    if env_value:
-        return Path(env_value)
-    return DEFAULT_DATA_DIR
+    return load_config(data_dir=cli_data_dir).data_dir
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the collector CLI scaffold.
 
     :param argv: optional argument list; defaults to ``sys.argv[1:]``
-    :return: process exit code (``0`` on success)
+    :return: process exit code (``0`` on success, ``2`` on invalid configuration)
     """
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -66,7 +60,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    data_dir = resolve_data_dir(args.data_dir)
+    try:
+        data_dir = resolve_data_dir(args.data_dir)
+    except ConfigError as exc:
+        logger.error("Invalid configuration: %s", exc)
+        return 2
     logger.info(
         "AFIR collector scaffold started (once=%s, data_dir=%s)",
         args.once,
