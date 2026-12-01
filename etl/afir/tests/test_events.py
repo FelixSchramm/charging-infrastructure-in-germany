@@ -543,6 +543,22 @@ def test_raw_status_change_within_same_class_is_an_event(master_data, sequence):
     assert len(repeated) == len(events)
 
 
+def test_raw_status_change_with_a_new_price_keeps_the_observation_time(
+    master_data, sequence
+):
+    """``charging`` -> ``reserved`` plus a price is a status change, not price-only."""
+    _, carry = build_events(sequence[:1], *master_data, None)
+    rows, info = sequence[4]
+    events, _ = build_events(
+        [(rows.assign(raw_status="reserved"), info)], *master_data, carry
+    )
+
+    assert events["raw_status"].tolist() == ["reserved"]
+    assert events["price_kwh"].tolist() == [0.62]
+    assert info["publication_time"] != rows["observed_at"].iloc[0]
+    assert events["ts"].iloc[0] == rows["observed_at"].iloc[0]
+
+
 def test_unmatched_points_are_retained_and_counted_once(master_data, sequence, caplog):
     """A missing static match preserves point and offer IDs with a null EVSE ID."""
     sites, rates = master_data

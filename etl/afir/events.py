@@ -385,10 +385,10 @@ def build_events(
             rate_id, prices = _update_point_prices(
                 point, previous, revalidated, updates
             )
-            status_changed = previous is None or previous.status_class != status_class
-            # A change within a class (reserved -> charging) is an event too: the
-            # daily occupancy count (#80) needs the raw status.
-            raw_changed = previous is not None and previous.raw_status != raw_status
+            # Compare the raw status, not the class: a change within a class
+            # (reserved -> charging) is a status change too, which the daily
+            # occupancy count (#80) needs.
+            status_changed = previous is None or previous.raw_status != raw_status
             prices_changed = previous is not None and previous.prices != prices
 
             ts = observed_at
@@ -399,7 +399,7 @@ def build_events(
             gap_start = last_gap.get(offer_id)
             if gap_start is not None and ts < gap_start:
                 ts = max(arrived_at, gap_start)
-            changed = status_changed or raw_changed or prices_changed or revalidated
+            changed = status_changed or prices_changed or revalidated
             if not changed:
                 ts = max(ts, previous.ts)
             state = _State(
