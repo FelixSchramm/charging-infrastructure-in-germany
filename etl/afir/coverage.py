@@ -12,6 +12,7 @@ are normalized to UTC.
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -137,8 +138,10 @@ def _collect_day_state(
         within ``[start_utc, end_utc)``
     """
     n_minutes = int((end_utc - start_utc).total_seconds()) // 60
-    alive_by_offer: dict[str, list[bool]] = {}
-    resets_by_offer: dict[str, list[datetime]] = {}
+    alive_by_offer: defaultdict[str, list[bool]] = defaultdict(
+        lambda: [False] * n_minutes
+    )
+    resets_by_offer: defaultdict[str, list[datetime]] = defaultdict(list)
 
     for record in fetchlog:
         if not isinstance(record, Mapping):
@@ -158,7 +161,7 @@ def _collect_day_state(
                 if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
                     continue
                 offer_id = raw_offer_id.strip()
-                flags = alive_by_offer.setdefault(offer_id, [False] * n_minutes)
+                flags = alive_by_offer[offer_id]
                 if is_alive:
                     flags[minute_idx] = True
             continue
@@ -176,13 +179,13 @@ def _collect_day_state(
             if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
                 continue
             offer_id = raw_offer_id.strip()
-            flags = alive_by_offer.setdefault(offer_id, [False] * n_minutes)
+            flags = alive_by_offer[offer_id]
             if entry.get("final_outcome") in ALIVE_OUTCOMES:
                 flags[minute_idx] = True
             if entry.get("reset") is True:
-                resets_by_offer.setdefault(offer_id, []).append(run_utc)
+                resets_by_offer[offer_id].append(run_utc)
 
-    return alive_by_offer, resets_by_offer
+    return dict(alive_by_offer), dict(resets_by_offer)
 
 
 def alive_minutes(

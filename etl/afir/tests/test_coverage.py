@@ -492,3 +492,111 @@ def test_validation_rejects_invalid_day_and_threshold(
     monkeypatch.setenv("AFIR_CURSOR_MAX_AGE_MIN", "invalid")
     with pytest.raises(ConfigError):
         gaps([], WINTER_DAY)
+
+
+def test_gaps_disjoint_intervals_multiple_offers_and_utc_dtypes() -> None:
+    """Disjoint gaps and multi-offer outputs are sorted with UTC dtypes.
+
+    :return: ``None``
+    """
+    start_utc, _ = day_bounds_utc(WINTER_DAY)
+    offer_b = _build_minute_records(
+        WINTER_DAY, offer_id="offer-b", skip_minutes=set(range(300, 390))
+    )
+    offer_a = _build_minute_records(
+        WINTER_DAY,
+        offer_id="offer-a",
+        skip_minutes=set(range(60, 130)),
+        reset_minutes={500},
+    )
+
+    gaps_df = gaps(offer_b + offer_a, WINTER_DAY)
+
+    assert list(gaps_df.columns) == GAP_COLUMNS
+    assert str(gaps_df["gap_start"].dtype) == "datetime64[ns, UTC]"
+    assert str(gaps_df["gap_end"].dtype) == "datetime64[ns, UTC]"
+    assert list(gaps_df["offer_id"]) == ["offer-a", "offer-a", "offer-b"]
+
+    reset_ts = pd.Timestamp(start_utc + timedelta(minutes=500, seconds=15))
+    assert gaps_df.iloc[0]["gap_start"] == pd.Timestamp(
+        start_utc + timedelta(minutes=60)
+    )
+    assert gaps_df.iloc[0]["gap_end"] == pd.Timestamp(
+        start_utc + timedelta(minutes=130)
+    )
+    assert gaps_df.iloc[1]["gap_start"] == reset_ts
+    assert gaps_df.iloc[1]["gap_end"] == reset_ts
+    assert gaps_df.iloc[2]["gap_start"] == pd.Timestamp(
+        start_utc + timedelta(minutes=300)
+    )
+    assert gaps_df.iloc[2]["gap_end"] == pd.Timestamp(
+        start_utc + timedelta(minutes=390)
+    )
+
+
+def test_out_of_day_bounds_non_utc_offset_and_datetime_run_at() -> None:
+    """Enforce half-open Berlin bounds and support non-UTC strings and datetimes.
+
+    :return: ``None``
+    """
+    records: list[dict[str, Any]] = [
+        # Before [2026-11-30T23:00Z, 2026-12-01T23:00Z) -> ignored.
+        {
+            "run_at": "2026-11-30T22:59:59+00:00",
+            "results": [
+                {
+                    "offer_id": "offer-a",
+                    "subscription_id": "101",
+                    "kind": "dyn",
+                    "final_outcome": "not_modified",
+                    "reset": True,
+                }
+            ],
+        },
+        # Exact exclusive end_utc -> ignored.
+        {
+            "run_at": "2026-12-01T23:00:00+00:00",
+            "results": [
+                {
+                    "offer_id": "offer-a",
+                    "subscription_id": "101",
+                    "kind": "dyn",
+                    "final_outcome": "not_modified",
+                    "reset": True,
+                }
+            ],
+        },
+        # Berlin offset string -> 2026-11-30T23:05:00Z (minute index 5).
+        {
+            "run_at": "2026-12-01T00:05:00+01:00",
+            "results": [
+                {
+                    "offer_id": "offer-a",
+                    "subscription_id": "101",
+                    "kind": "dyn",
+                    "final_outcome": "not_modified",
+                    "reset": False,
+                }
+            ],
+        },
+        # Timezone-aware datetime object -> minute index 1439.
+        {
+            "run_at": datetime(2026, 12, 1, 22, 59, 30, tzinfo=timezone.utc),
+            "results": [
+                {
+                    "offer_id": "offer-a",
+                    "subscription_id": "101",
+                    "kind": "dyn",
+                    "final_outcome": "limit",
+                    "reset": False,
+                }
+            ],
+        },
+    ]
+
+    alive_df = alive_minutes(records, WINTER_DAY)
+    assert len(alive_df) == 1440
+    assert int(alive_df["alive"].sum()) == 2
+    assert alive_df.iloc[5]["alive"]
+    assert alive_df.iloc[1439]["alive"]
+    assert not alive_df.iloc[0]["alive"]
