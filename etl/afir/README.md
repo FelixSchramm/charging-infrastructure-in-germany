@@ -252,6 +252,30 @@ Der dynamische Parser wandelt ein DATEX-II-v3-Statuspaket (`aegiEnergyInfrastruc
 - **Zeitstempel-Rückfallkette (`observed_at` in UTC):** `lastUpdated` am Ladepunkt → `lastUpdated` an der Station → `publicationTime` → `fetched_at`. Ungültige ISO-8601-Werte lösen eine Warnung aus und fallen auf die nächste Ebene zurück.
 - **Preisänderungen (`energyRateUpdate`):** `pricePerKWh`, `pricePerMinute`, `basePrice`/`flatRate` (`price_session`) und `free` (`0.0` für ungesetzte Preisfelder) werden wie im Stammdaten-Parser verarbeitet (inklusive Netto-zu-Brutto-Umrechnung bei `taxIncluded = false`). Ohne `energyRateUpdate` bleiben alle Preisfelder `None`/`NaN`.
 
+## Statusklassen (`status.py`)
+
+Die Tageswerte rechnen mit genau vier Statusklassen (`STATUS_CLASSES`): `occupied`, `available`, `out_of_order` und `unknown`. Die Abbildung folgt dem Mobilithek-AFIR-Profil (Kapitel 2.3, Tabelle 1) und den Live-Befunden.
+
+| Symbol | Zweck |
+|---|---|
+| `STATUS_CLASSES` | Tupel der vier Zielklassen (`occupied`, `available`, `out_of_order`, `unknown`) |
+| `STATUS_CLASS_MAP` | schreibgeschützte Zuordnungstabelle (`MappingProxyType`) aller 14 DATEX-II-Statuswerte auf ihre Zielklasse |
+| `to_status_class(raw_status)` | bildet einen Rohstatus auf eine der vier Klassen ab; unbekannte oder fehlende Werte ergeben `unknown` und protokollieren genau einmal je Wert eine `WARNING` |
+
+| DATEX-II-Wert | Klasse | Begründung |
+|---|---|---|
+| `available` | `available` | frei und nutzbar |
+| `charging` | `occupied` | lädt; zählt in #80 als Belegung |
+| `reserved` | `occupied` | für andere nicht nutzbar (in #80 keine Ladebelegung) |
+| `blocked` | `occupied` | physisch blockiert, z. B. durch ein Fahrzeug (in #80 keine Ladebelegung) |
+| `occupied` | `occupied` | laut Profil nicht zu verwenden, aber zulässig; zählt wegen des Tesla-Live-Befunds in #80 ebenfalls als Belegung |
+| `faulted`, `outOfOrder`, `unavailable`, `outOfStock`, `inoperative` | `out_of_order` | Störung, keine Energie, nicht aktiv |
+| `planned`, `removed` | `out_of_order` | nicht in Betrieb; werden in #89 getrennt gezählt, damit dauerhaft stillgelegte Punkte die Störungsquote nicht verzerren |
+| `unknown`, `extendedG` | `unknown` | Zustand unbekannt oder nicht weiter spezifiziert (kein Warn-Log) |
+| alle anderen / fehlende Werte | `unknown` | unbekannte Zeichenketten (auch aufgelöste `extendedValueG`) sowie `None`/`NaN` ergeben `unknown` plus einmalige Warnung im Log je Wert |
+
+**Live-Befunde:** Tesla meldet `occupied` statt `charging` (und im Snapshot 78 % `unknown`), weshalb `occupied` in #80 ebenfalls als Belegung zählt; der Qualitätsbericht (#89) weist je Angebot aus, welcher Belegt-Wert verwendet wird. EnBW meldete in der Stichprobe ausschließlich `available`, `charging` und `outOfOrder`.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
