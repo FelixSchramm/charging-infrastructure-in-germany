@@ -161,6 +161,17 @@ def test_enrich_ags_empty_and_missing_shapefile(
     assert pd.isna(out.loc[0, "kreis"])
     assert pd.isna(out.loc[0, "bundesland"])
 
+    # Blank ARS strings must normalize to None rather than "00000".
+    monkeypatch.setattr(
+        bnetza_update,
+        "add_ags",
+        lambda frame: frame.assign(ARS=["   "]),
+    )
+    blank_out = enrich_ags(df)
+    assert pd.isna(blank_out.loc[0, "ags"])
+    assert pd.isna(blank_out.loc[0, "kreis"])
+    assert pd.isna(blank_out.loc[0, "bundesland"])
+
 
 def test_match_bnetza_stage1_station_id_and_unique_point_powers():
     """Stage 1 matches EnBW-like station_id_bnetza and disambiguates points by power."""
@@ -442,6 +453,14 @@ def test_match_bnetza_point_level_mixed_evse_and_count_mismatch():
                 "station_id_bnetza": "700003",
                 "max_power_kw": 250.0,
             },
+            # Station 4: matching power, conflicting EVSE IDs -> station-only
+            {
+                "station_idg": "st-conflict",
+                "refill_point_idg": "rp-7",
+                "evse_id": "DE*EBW*EOLD",
+                "station_id_bnetza": "700004",
+                "max_power_kw": 150.0,
+            },
         ]
     )
     register = _make_register_df(
@@ -481,6 +500,11 @@ def test_match_bnetza_point_level_mixed_evse_and_count_mismatch():
                 "ladepunkt_id": "DE*EBW*E100*2#CCS",
                 "LadeleistungInKW": 250.0,
             },
+            {
+                "ladestation_id": 700004,
+                "ladepunkt_id": "DE*EBW*ENEW#CCS",
+                "LadeleistungInKW": 150.0,
+            },
         ]
     )
 
@@ -493,6 +517,8 @@ def test_match_bnetza_point_level_mixed_evse_and_count_mismatch():
     assert pd.isna(out.loc["rp-4", "bnetza_ladepunkt_id"])
     assert out.loc["rp-5", "bnetza_ladepunkt_id"] == "DE*EBW*E100*1#CCS"
     assert out.loc["rp-6", "bnetza_ladepunkt_id"] == "DE*EBW*E100*2#CCS"
+    assert out.loc["rp-7", "bnetza_ladestation_id"] == "700004"
+    assert pd.isna(out.loc["rp-7", "bnetza_ladepunkt_id"])
 
 
 def test_r2_unavailable_degrades_gracefully(
@@ -533,6 +559,7 @@ def test_r2_unavailable_degrades_gracefully(
 def test_operators_match_and_power_class_and_summary():
     """Verify fuzzy operator rules, power classes, and per-offer summary metrics."""
     assert operators_match("DE*TSL", "Tesla Germany GmbH")
+    assert operators_match("DE*EON", "E.ON Drive GmbH")
     assert operators_match("EBW", "EnBW mobility+ AG und Co. KG")
     assert operators_match("Stadtwerke München", "Stadtwerke Muenchen GmbH")
     assert operators_match("Fastned", "Fastnet Deutschland GmbH")

@@ -41,6 +41,12 @@ EVSE_2 = "DE*SYA*E1001*2"
 EVSE_4 = "DE*SYB*E2001*1"
 
 
+@pytest.fixture(autouse=True)
+def _stub_bnetza_register(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``build_day`` tests offline even when ``R2_*`` env vars are set."""
+    monkeypatch.setattr(build_day_mod, "load_bnetza_register", lambda: None)
+
+
 def _sub(offer_id: str, kind: str, sub_id: str = "101") -> Subscription:
     """Build a synthetic :class:`Subscription` for test raw writes.
 

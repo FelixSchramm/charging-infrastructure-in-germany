@@ -79,6 +79,7 @@ OPERATOR_TOKEN_MIN_LEN = 3
 STATION_ID_FORMAT_RE = re.compile(r"^[0-9]+$")
 _EVSE_ID_RE = re.compile(r"^[A-Z]{2}\*")
 _COUNTRY_CODE_PREFIX_RE = re.compile(r"^[a-z]{2}[*\-_]")
+_DOT_ABBREV_RE = re.compile(r"\b([a-z])\.([a-z]+)\b")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 MATCH_METHODS = ("station_id", "coords", "none")
@@ -309,6 +310,7 @@ def _normalize_operator_tokens(value: str) -> tuple[str, ...]:
     :return: tuple of normalized alphanumeric tokens
     """
     cleaned = value.strip().lower().translate(_UMLAUT_TABLE)
+    cleaned = _DOT_ABBREV_RE.sub(r"\1\2", cleaned)
     cleaned = _NON_ALNUM_RE.sub(" ", cleaned).strip()
     if not cleaned:
         return ()
@@ -489,11 +491,13 @@ def enrich_ags(sites: pd.DataFrame) -> pd.DataFrame:
             result[col] = pd.Series(dtype="object")
         return result
 
-    lat = pd.to_numeric(result["latitude"], errors="coerce")
-    lon = pd.to_numeric(result["longitude"], errors="coerce")
-    valid_mask = np.isfinite(lat.to_numpy(dtype="float64", na_value=np.nan)) & (
-        np.isfinite(lon.to_numpy(dtype="float64", na_value=np.nan))
+    lat_arr = pd.to_numeric(result["latitude"], errors="coerce").to_numpy(
+        dtype="float64", na_value=np.nan
     )
+    lon_arr = pd.to_numeric(result["longitude"], errors="coerce").to_numpy(
+        dtype="float64", na_value=np.nan
+    )
+    valid_mask = np.isfinite(lat_arr) & np.isfinite(lon_arr)
 
     if not valid_mask.any():
         for col in AGS_COLUMNS:
@@ -502,8 +506,8 @@ def enrich_ags(sites: pd.DataFrame) -> pd.DataFrame:
 
     coords_df = pd.DataFrame(
         {
-            "Breitengrad": np.where(valid_mask, lat.to_numpy(dtype="float64"), np.nan),
-            "Laengengrad": np.where(valid_mask, lon.to_numpy(dtype="float64"), np.nan),
+            "Breitengrad": np.where(valid_mask, lat_arr, np.nan),
+            "Laengengrad": np.where(valid_mask, lon_arr, np.nan),
         }
     )
     joined = bnetza_update.add_ags(coords_df)
@@ -519,12 +523,13 @@ def enrich_ags(sites: pd.DataFrame) -> pd.DataFrame:
             kreis_values.append(None)
             bundesland_values.append(None)
             continue
-        ags = str(raw_ars).strip().zfill(5)
-        if not ags:
+        raw_str = str(raw_ars).strip()
+        if not raw_str:
             ags_values.append(None)
             kreis_values.append(None)
             bundesland_values.append(None)
             continue
+        ags = raw_str.zfill(5)
         ags_values.append(ags)
         kreis_values.append(kreis_lookup.get(ags))
         bundesland_values.append(BUNDESLAND_BY_SN_L.get(ags[:2]))
@@ -850,8 +855,11 @@ def _match_station_points(
     afir_matches: dict[int, list[int]] = {i: [] for i in rem_afir}
     reg_matches: dict[int, list[int]] = {j: [] for j in rem_reg}
     for a_idx in rem_afir:
-        p_a = afir_points[a_idx][2]
+        _, a_evse, p_a = afir_points[a_idx]
         for r_idx in rem_reg:
+            r_evse = reg_points[r_idx].evse_id
+            if a_evse is not None and r_evse is not None and a_evse != r_evse:
+                continue
             if _powers_match(p_a, reg_points[r_idx].power_kw):
                 afir_matches[a_idx].append(r_idx)
                 reg_matches[r_idx].append(a_idx)
