@@ -261,6 +261,7 @@ def test_config_defaults() -> None:
     assert config.base_url == DEFAULT_BASE_URL
     assert config.poll_seconds == 30
     assert config.max_packages_per_drain == 500
+    assert config.cursor_max_age_min == 60
 
 
 def test_config_from_environment() -> None:
@@ -277,6 +278,7 @@ def test_config_from_environment() -> None:
             "AFIR_BASE_URL": "http://127.0.0.1:9/api",
             "AFIR_POLL_SECONDS": "5",
             "AFIR_MAX_PACKAGES_PER_DRAIN": "7",
+            "AFIR_CURSOR_MAX_AGE_MIN": "15",
         }
     )
 
@@ -287,6 +289,7 @@ def test_config_from_environment() -> None:
     assert config.base_url == "http://127.0.0.1:9/api"
     assert config.poll_seconds == 5
     assert config.max_packages_per_drain == 7
+    assert config.cursor_max_age_min == 15
 
 
 def test_config_blank_values_use_defaults() -> None:
@@ -314,7 +317,10 @@ def test_config_cli_data_dir_wins(tmp_path: Path) -> None:
     assert config.data_dir == tmp_path
 
 
-@pytest.mark.parametrize("name", ["AFIR_POLL_SECONDS", "AFIR_MAX_PACKAGES_PER_DRAIN"])
+@pytest.mark.parametrize(
+    "name",
+    ["AFIR_POLL_SECONDS", "AFIR_MAX_PACKAGES_PER_DRAIN", "AFIR_CURSOR_MAX_AGE_MIN"],
+)
 @pytest.mark.parametrize("value", ["abc", "1.5", "0", "-3"])
 def test_config_invalid_numbers(name: str, value: str) -> None:
     """Verify non-integer and non-positive numbers name the variable.

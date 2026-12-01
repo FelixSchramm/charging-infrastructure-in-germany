@@ -22,6 +22,7 @@ DEFAULT_BASE_URL = (
 )
 DEFAULT_POLL_SECONDS = 30
 DEFAULT_MAX_PACKAGES_PER_DRAIN = 500
+DEFAULT_CURSOR_MAX_AGE_MIN = 60
 
 KINDS = ("dyn", "stat")
 MODES = ("pull", "push")
@@ -64,6 +65,8 @@ class CollectorConfig:
     :param base_url: Mobilithek subscription endpoint without query string
     :param poll_seconds: pause between two pull cycles
     :param max_packages_per_drain: package limit per subscription and cycle
+    :param cursor_max_age_min: a stored cursor older than this many minutes is
+        reset because buffered packages may have expired (#69)
     """
 
     data_dir: Path
@@ -73,6 +76,7 @@ class CollectorConfig:
     base_url: str
     poll_seconds: int
     max_packages_per_drain: int
+    cursor_max_age_min: int
 
 
 def _env_text(env: Mapping[str, str], name: str, default: str) -> str:
@@ -131,6 +135,9 @@ def load_config(
         poll_seconds=_env_positive_int(env, "AFIR_POLL_SECONDS", DEFAULT_POLL_SECONDS),
         max_packages_per_drain=_env_positive_int(
             env, "AFIR_MAX_PACKAGES_PER_DRAIN", DEFAULT_MAX_PACKAGES_PER_DRAIN
+        ),
+        cursor_max_age_min=_env_positive_int(
+            env, "AFIR_CURSOR_MAX_AGE_MIN", DEFAULT_CURSOR_MAX_AGE_MIN
         ),
     )
 
