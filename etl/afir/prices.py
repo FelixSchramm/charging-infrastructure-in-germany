@@ -94,15 +94,20 @@ def _timeline(
 def _change_count(timeline: pd.DataFrame) -> pd.Series:
     """Count the price changes that happened on the day.
 
-    A change is a new value of an amount or of the currency where the previous
-    state had a different known value. A price that only becomes known (first
-    snapshot, first tariff) is no change, and neither is an event from before
-    the day or one that repeats the price.
+    A change is a new value of an amount or of the currency that differs from
+    the last known value before it, also across a state without that value. A
+    price that only becomes known (first snapshot, first tariff) is no change,
+    and neither is an event from before the day or one that repeats the price.
 
     :param timeline: sorted states from :func:`_timeline`
     :return: changes per point
     """
-    previous = timeline.groupby(_KEY, sort=False)[_PRICES].shift()
+    # Compare with the last known value, so 0.50 -> unknown -> 0.60 is a change
+    # and min/max cannot differ on a day without changes.
+    last_known = timeline.groupby(_KEY, sort=False)[_PRICES].ffill()
+    previous = last_known.groupby(
+        [timeline["offer_id"], timeline["evse_id"]], sort=False
+    ).shift()
     current = timeline[_PRICES]
     differs = (previous.notna() & current.notna() & previous.ne(current)).any(axis=1)
     counted = differs & timeline["inside"]

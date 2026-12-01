@@ -217,6 +217,24 @@ def test_events_that_repeat_the_price_are_no_change():
     assert _row(result)["price_change_count"] == 0
 
 
+def test_change_across_an_unknown_price_counts():
+    """A price that is unknown for a while still changes from its last value."""
+    events = _events(
+        (_at(DAY, 8), _price()),
+        (_at(DAY, 16), _price(kwh=0.60)),
+        (_at(DAY, 20), _price()),
+        (_at(DAY, 22), _price(kwh=0.60)),
+    )
+
+    result = daily_prices(events, _carry(_price(kwh=0.50)), DAY)
+
+    row = _row(result)
+    assert row["price_kwh_min"] == 0.50
+    assert row["price_kwh_max"] == 0.60
+    # 0.50 -> unknown -> 0.60 is one change; 0.60 -> unknown -> 0.60 is none.
+    assert row["price_change_count"] == 1
+
+
 def test_mixed_currencies_warn_and_give_no_value(caplog):
     """Amounts in two currencies cannot be compared, so nothing is reported."""
     events = pd.concat(
