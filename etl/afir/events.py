@@ -281,13 +281,13 @@ def build_events(
         offer_id: pd.Timestamp(ts)
         for offer_id, ts in carry_metadata.get("last_gap", {}).items()
     }
-    seen = defaultdict(
-        set,
-        {
-            offer_id: set(hashes)
-            for offer_id, hashes in carry_metadata.get("payload_hashes", {}).items()
-        },
-    )
+    # Replays are checked against the previous run only, and only this run's
+    # hashes are carried on, so gap-free offers cannot grow the carry daily.
+    carried_hashes = {
+        offer_id: set(hashes)
+        for offer_id, hashes in carry_metadata.get("payload_hashes", {}).items()
+    }
+    seen: dict[str, set[str]] = defaultdict(set)
     offer_tables = dict(carry_metadata.get("table_references", {}))
     unmatched: dict[str, set[str]] = defaultdict(set)
     missing_id: Counter[str] = Counter()
@@ -318,6 +318,7 @@ def build_events(
         if rows is None:
             last_gap[offer_id] = arrived_at
             seen[offer_id].clear()
+            carried_hashes.pop(offer_id, None)
             # A leading gap can use the next package if the offer's table is
             # still unknown. A trailing gap uses the last recorded reference.
             gap_sites = {
@@ -353,7 +354,7 @@ def build_events(
             signature = sha256(
                 repr((source, published_at, observations)).encode()
             ).hexdigest()
-        if signature in seen[offer_id]:
+        if signature in seen[offer_id] or signature in carried_hashes.get(offer_id, ()):
             continue
         seen[offer_id].add(signature)
         if table_references:

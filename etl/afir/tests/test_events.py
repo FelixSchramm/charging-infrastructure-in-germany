@@ -153,6 +153,16 @@ def test_repeated_payload_cannot_undo_a_newer_delta(
     assert carry.set_index("refill_point_idg").loc[POINT_4, "raw_status"] == "available"
 
 
+def test_replay_history_is_limited_to_the_previous_run(master_data, sequence):
+    """Gap-free days carry only their own hashes, so the carry stays bounded."""
+    _, carry = build_events(sequence[:1], *master_data, None)
+    _, carry = build_events(sequence[1:2], *master_data, carry)
+    _, carry = build_events(sequence[2:3], *master_data, carry)
+
+    hashes = carry.attrs["afir_events"]["payload_hashes"][OFFER]
+    assert hashes == [sequence[2][1]["payload_hash"]]
+
+
 def test_timestamps_do_not_reorder_packages(master_data, sequence):
     """Even decreasing observed and publication times leave raw order intact."""
     earlier_rows, earlier_meta = sequence[2]
