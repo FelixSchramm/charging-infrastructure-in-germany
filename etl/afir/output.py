@@ -9,11 +9,16 @@ directory. A re-run replaces the day's partition.
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import fcntl
 import os
-from contextlib import suppress
+import shutil
+import sys
+from contextlib import contextmanager, suppress
 from datetime import date
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 import pandas as pd
 import pyarrow as pa
@@ -33,6 +38,37 @@ __all__ = [
 _KEY = ["offer_id", "evse_id"]
 _DAILY_FILE = "daily.parquet"
 _STATE_FILE = "state.parquet"
+_STAGING_DIR = ".staging"
+_CLEANUP_LOCK = ".cleanup.lock"
+_RUN_PREFIX = "write-"
+_RUN_LOCK = ".lock"
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _load_renameat2():
+    """Return the Linux ``renameat2`` libc function, or ``None`` if absent.
+
+    :return: configured ``ctypes`` function or ``None``
+    """
+    if sys.platform != "linux":
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        return None
+    fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_RENAMEAT2 = _load_renameat2()
 
 # The date and the key identify each daily row.
 DAILY_SCHEMA = pa.schema(
@@ -117,36 +153,182 @@ def merge_daily(
     return merged.sort_values(_KEY, ignore_index=True)[DAILY_SCHEMA.names]
 
 
-def _replace_file(table: pa.Table, partition: Path, filename: str) -> Path:
-    """Replace the partition with one complete Parquet file.
+@contextmanager
+def _exclusive_lock(lock_path: Path):
+    """Hold an exclusive ``flock`` on ``lock_path`` for the block duration.
 
-    Write outside the partition so concurrent runs can stage their files
-    independently. Publish the completed file with an atomic rename, then
-    clear older entries from the partition.
+    :param lock_path: path to the lock file (created if absent)
+    :return: context holding the exclusive file lock
+    """
+    with lock_path.open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _sweep_orphans(staging_root: Path) -> None:
+    """Remove staging directories left behind by terminated writers.
+
+    Must run under the staging root's cleanup lock so no live writer can be
+    between creating its directory and locking ``.lock``.
+
+    :param staging_root: directory holding per-write staging folders
+    """
+    for entry in staging_root.iterdir():
+        if (
+            not entry.name.startswith(_RUN_PREFIX)
+            or entry.is_symlink()
+            or not entry.is_dir()
+        ):
+            continue
+        lock_file = entry / _RUN_LOCK
+        if not lock_file.exists():
+            shutil.rmtree(entry, ignore_errors=True)
+            continue
+        with lock_file.open("a+b") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Active writer still holds this staging directory.
+                continue
+            try:
+                shutil.rmtree(entry, ignore_errors=True)
+            finally:
+                with suppress(OSError):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _staging_dir(base_path: Path):
+    """Create a locked per-write staging directory outside the datasets.
+
+    Cleans up orphaned staging directories from crashed runs on entry without
+    disturbing active writers, and removes this run's directory on exit.
+
+    :param base_path: private AFIR data directory (``AFIR_DATA_DIR``)
+    :return: context yielding the per-write staging directory path
+    """
+    staging_root = base_path / _STAGING_DIR
+    staging_root.mkdir(parents=True, exist_ok=True)
+    cleanup_lock = staging_root / _CLEANUP_LOCK
+
+    with _exclusive_lock(cleanup_lock):
+        _sweep_orphans(staging_root)
+        run_dir = Path(mkdtemp(dir=staging_root, prefix=_RUN_PREFIX))
+        run_lock_handle = (run_dir / _RUN_LOCK).open("a+b")
+        try:
+            fcntl.flock(run_lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            run_lock_handle.close()
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
+
+    try:
+        yield run_dir
+    finally:
+        try:
+            with _exclusive_lock(cleanup_lock):
+                shutil.rmtree(run_dir, ignore_errors=True)
+        finally:
+            with suppress(OSError):
+                fcntl.flock(run_lock_handle.fileno(), fcntl.LOCK_UN)
+            run_lock_handle.close()
+
+
+def _fsync_dir(path: Path) -> None:
+    """Flush directory entries to disk.
+
+    :param path: existing directory to synchronize
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _exchange_paths(source: Path, target: Path) -> None:
+    """Atomically swap ``source`` and ``target`` via Linux ``renameat2``.
+
+    :param source: staged partition directory
+    :param target: existing partition directory to replace
+    :raises OSError: if ``renameat2`` fails or is unavailable
+    """
+    if _RENAMEAT2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available on this platform")
+    ctypes.set_errno(0)
+    rc = _RENAMEAT2(
+        _AT_FDCWD,
+        os.fsencode(source),
+        _AT_FDCWD,
+        os.fsencode(target),
+        _RENAME_EXCHANGE,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(source), None, str(target))
+
+
+def _publish_partition(staged_dir: Path, partition: Path) -> None:
+    """Publish ``staged_dir`` at ``partition`` without mixing old and new files.
+
+    Uses ``os.rename`` when ``partition`` does not yet exist (or is empty) and
+    atomically exchanges both directories via ``RENAME_EXCHANGE`` when
+    ``partition`` already contains files, moving the replaced directory back
+    into staging for cleanup.
+
+    :param staged_dir: completed partition directory inside staging
+    :param partition: destination partition path
+    :raises OSError: if the partition cannot be published
+    """
+    for _ in range(3):
+        try:
+            os.rename(staged_dir, partition)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+        try:
+            _exchange_paths(staged_dir, partition)
+            return
+        except FileNotFoundError:
+            # Partition was removed between rename and exchange; retry create.
+            continue
+    os.rename(staged_dir, partition)
+
+
+def _replace_partition(
+    table: pa.Table, base_path: Path, partition: Path, filename: str
+) -> Path:
+    """Replace ``partition`` atomically with one complete Parquet file.
+
+    Stages the new partition directory under ``<base_path>/.staging/`` so
+    dataset scans never see in-progress or crashed writes, then publishes the
+    entire directory in one atomic rename or directory exchange.
 
     :param table: complete new content
+    :param base_path: private AFIR data directory (``AFIR_DATA_DIR``)
     :param partition: partition directory, created if missing
     :param filename: name of the Parquet file in the partition
     :return: path of the written file
-    :raises OSError: if the file cannot be written
+    :raises OSError: if the file or partition cannot be written
     """
-    partition.parent.mkdir(parents=True, exist_ok=True)
-    target = partition / filename
-    with TemporaryDirectory(dir=partition.parent, prefix=".write-") as temp_dir:
-        staging = Path(temp_dir)
-        pending = staging / filename
+    with _staging_dir(base_path) as run_dir:
+        staged_partition = run_dir / "partition"
+        staged_partition.mkdir()
+        pending = staged_partition / filename
         with pending.open("wb") as handle:
             pq.write_table(table, handle, compression="zstd")
             handle.flush()
             os.fsync(handle.fileno())
-        partition.mkdir(exist_ok=True)
-        pending.replace(target)
-        for stale in partition.iterdir():
-            if stale != target:
-                # Another writer may already have cleared this entry.
-                with suppress(FileNotFoundError):
-                    stale.replace(staging / stale.name)
-    return target
+        _fsync_dir(staged_partition)
+        partition.parent.mkdir(parents=True, exist_ok=True)
+        _publish_partition(staged_partition, partition)
+        _fsync_dir(partition.parent)
+    return partition / filename
 
 
 def write_daily(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Path:
@@ -172,10 +354,9 @@ def write_daily(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Pat
     )
     if not set(pc.unique(table["date"]).to_pylist()) <= {partition_day}:
         raise ValueError(f"rows of another day than {partition_day} in afir_daily")
-    partition = (
-        Path(base_path) / "curated" / "afir_daily" / f"date={partition_day.isoformat()}"
-    )
-    return _replace_file(table, partition, _DAILY_FILE)
+    base = Path(base_path)
+    partition = base / "curated" / "afir_daily" / f"date={partition_day.isoformat()}"
+    return _replace_partition(table, base, partition, _DAILY_FILE)
 
 
 def write_state(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Path:
@@ -201,7 +382,6 @@ def write_state(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Pat
     table = pa.Table.from_pandas(
         df[STATE_SCHEMA.names], schema=STATE_SCHEMA, preserve_index=False
     )
-    partition = (
-        Path(base_path) / "state" / "afir_state" / f"date={partition_day.isoformat()}"
-    )
-    return _replace_file(table, partition, _STATE_FILE)
+    base = Path(base_path)
+    partition = base / "state" / "afir_state" / f"date={partition_day.isoformat()}"
+    return _replace_partition(table, base, partition, _STATE_FILE)

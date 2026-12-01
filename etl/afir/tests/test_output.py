@@ -1,5 +1,8 @@
 """Exercise the daily table and end state writer (etl/afir/output.py)."""
 
+import os
+import subprocess
+import sys
 from datetime import date, datetime
 from pathlib import Path
 
@@ -22,12 +25,14 @@ from etl.afir.parser.parse_dynamic import parse_dynamic
 from etl.afir.parser.parse_static import load_payload, parse_static
 from etl.afir.prices import DAILY_PRICE_COLUMNS, daily_prices
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = Path(__file__).parent / "fixtures"
 OFFER = "dynamic"
 DAY = date(2026, 11, 30)  # the fixture packages arrive 23:10-00:00 Berlin time
 NEXT_DAY = date(2026, 12, 1)
 FIRST = "DE*SYA*E1001*1"
 SECOND = "DE*SYA*E1001*2"
+CRASH_EXIT_CODE = 99
 
 
 @pytest.fixture(scope="module")
@@ -223,29 +228,226 @@ def test_overlapping_writes_keep_staging_files_separate(tmp_path, merged, monkey
     assert pq.ParquetFile(path).read().num_rows == 1
 
 
-def test_a_stale_entry_removed_by_another_writer_is_ignored(
+def _run_writer_subprocess(
+    writer: str,
+    frame: pd.DataFrame,
+    data_dir: Path,
+    scratch_dir: Path,
+    *,
+    crash_at: str | None = None,
+) -> subprocess.CompletedProcess:
+    """Invoke ``write_daily`` or ``write_state`` in a fresh Python process.
+
+    Optionally terminates the child abruptly with ``os._exit`` at a chosen
+    crash point so neither Python ``finally`` blocks nor temp-dir cleanups run.
+
+    :param writer: ``"daily"`` or ``"state"``
+    :param frame: DataFrame to write
+    :param data_dir: ``AFIR_DATA_DIR`` passed to the writer
+    :param scratch_dir: directory outside ``data_dir`` for serializing ``frame``
+    :param crash_at: ``"after_fsync"``, ``"after_publish"``, or ``None``
+    :return: completed subprocess result
+    """
+    input_file = scratch_dir / f"input_{writer}.parquet"
+    frame.to_parquet(input_file, index=False)
+    script = (
+        "import os, sys\n"
+        "import pandas as pd\n"
+        "from etl.afir import output\n"
+        "writer_name, input_path, data_dir, day, crash_at, code = sys.argv[1:]\n"
+        "code = int(code)\n"
+        "if crash_at == 'after_fsync':\n"
+        "    real_fsync = output.os.fsync\n"
+        "    def crash_fsync(fd):\n"
+        "        real_fsync(fd)\n"
+        "        os._exit(code)\n"
+        "    output.os.fsync = crash_fsync\n"
+        "elif crash_at == 'after_publish':\n"
+        "    real_publish = output._publish_partition\n"
+        "    def crash_publish(staged_dir, partition):\n"
+        "        real_publish(staged_dir, partition)\n"
+        "        os._exit(code)\n"
+        "    output._publish_partition = crash_publish\n"
+        "frame = pd.read_parquet(input_path)\n"
+        "fn = output.write_daily if writer_name == 'daily' else output.write_state\n"
+        "fn(frame, data_dir, day)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            writer,
+            str(input_file),
+            str(data_dir),
+            DAY.isoformat(),
+            crash_at or "",
+            str(CRASH_EXIT_CODE),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _staging_run_dirs(data_dir: Path) -> list[Path]:
+    """Return active or orphaned per-write directories in ``.staging``.
+
+    :param data_dir: ``AFIR_DATA_DIR`` root
+    :return: list of ``write-*`` subdirectories
+    """
+    staging = data_dir / ".staging"
+    if not staging.exists():
+        return []
+    return [p for p in staging.iterdir() if p.name.startswith("write-")]
+
+
+@pytest.mark.parametrize(
+    ("writer", "dataset", "filename", "key_col"),
+    [
+        ("daily", "curated/afir_daily", "daily.parquet", "evse_id"),
+        ("state", "state/afir_state", "state.parquet", "refill_point_idg"),
+    ],
+)
+@pytest.mark.parametrize("crash_at", ["after_fsync", "after_publish"])
+def test_crash_during_correction_never_mixes_old_and_new_rows(
+    tmp_path, merged, pipeline, writer, dataset, filename, key_col, crash_at
+):
+    """A crash around publish exposes either old or new rows, never both."""
+    data_dir = tmp_path / "data"
+    full = merged.iloc[:2] if writer == "daily" else pipeline["carry_out"].iloc[:2]
+    corrected = full.iloc[:1]
+    write_fn = write_daily if writer == "daily" else write_state
+
+    # Seed an existing partition using a legacy part filename with two points (A, B).
+    initial_path = write_fn(full, data_dir, DAY)
+    partition = initial_path.parent
+    legacy = partition / "part-0.parquet"
+    initial_path.replace(legacy)
+    old_keys = full[key_col].tolist()
+    new_keys = corrected[key_col].tolist()
+
+    proc = _run_writer_subprocess(
+        writer, corrected, data_dir, tmp_path, crash_at=crash_at
+    )
+    assert proc.returncode == CRASH_EXIT_CODE, proc.stderr
+
+    # Readers must see either the old partition (A, B) or only the new one (A).
+    visible = pd.read_parquet(partition, partitioning=None)
+    dataset_dir = data_dir / dataset
+    if crash_at == "after_fsync":
+        assert list(partition.iterdir()) == [legacy]
+        assert visible[key_col].tolist() == old_keys
+        assert list(dataset_dir.rglob("*.parquet")) == [legacy]
+    else:
+        assert list(partition.iterdir()) == [partition / filename]
+        assert visible[key_col].tolist() == new_keys
+        assert list(dataset_dir.rglob("*.parquet")) == [partition / filename]
+
+    # A subsequent run cleans up the crashed writer's staging leftovers.
+    assert len(_staging_run_dirs(data_dir)) == 1
+    write_fn(corrected, data_dir, DAY)
+    assert _staging_run_dirs(data_dir) == []
+    assert list(data_dir.rglob("*.parquet")) == [partition / filename]
+    assert pd.read_parquet(dataset_dir, partitioning=None)[key_col].tolist() == new_keys
+
+
+@pytest.mark.parametrize(
+    ("writer", "dataset", "filename"),
+    [
+        ("daily", "curated/afir_daily", "daily.parquet"),
+        ("state", "state/afir_state", "state.parquet"),
+    ],
+)
+def test_repeated_crashes_after_fsync_leave_no_dataset_orphans(
+    tmp_path, merged, pipeline, writer, dataset, filename
+):
+    """Repeated abrupt exits after fsync leave zero Parquet files in the dataset."""
+    data_dir = tmp_path / "data"
+    one_row = merged.iloc[:1] if writer == "daily" else pipeline["carry_out"].iloc[:1]
+    write_fn = write_daily if writer == "daily" else write_state
+    dataset_dir = data_dir / dataset
+    target = _partition(data_dir, dataset) / filename
+
+    for attempt in range(2):
+        proc = _run_writer_subprocess(
+            writer, one_row, data_dir, tmp_path, crash_at="after_fsync"
+        )
+        assert proc.returncode == CRASH_EXIT_CODE, proc.stderr
+
+        # Staging stays outside the dataset even before a retry sweeps it.
+        expected_before_retry = [] if attempt == 0 else [target]
+        dataset_parquets = (
+            list(dataset_dir.rglob("*.parquet")) if dataset_dir.exists() else []
+        )
+        assert dataset_parquets == expected_before_retry
+        assert len(_staging_run_dirs(data_dir)) == 1
+
+        published = write_fn(one_row, data_dir, DAY)
+        assert published == target
+        assert list(dataset_dir.rglob("*.parquet")) == [target]
+        assert len(pd.read_parquet(dataset_dir, partitioning=None)) == 1
+        assert _staging_run_dirs(data_dir) == []
+        assert list(data_dir.rglob("*.parquet")) == [target]
+
+
+def test_orphan_cleanup_preserves_active_concurrent_writer(
     tmp_path, merged, monkeypatch
 ):
-    """A second cleanup can finish even if the first already moved an entry."""
-    path = write_daily(merged, tmp_path, DAY)
-    stale = path.with_name("part-0.parquet")
-    stale.touch()
-    replace = Path.replace
+    """Sweeping crashed staging folders must not disturb an active writer."""
+    data_dir = tmp_path / "data"
+    staging = data_dir / ".staging"
+    staging.mkdir(parents=True)
 
-    def replace_after_cleanup(source, target):
-        """Remove the stale file just before the rename.
+    # Simulate two crashed runs: one after locking and one before creating .lock.
+    crashed_locked = staging / "write-crashed-locked"
+    (crashed_locked / "partition").mkdir(parents=True)
+    (crashed_locked / ".lock").touch()
+    (crashed_locked / "partition" / "daily.parquet").write_bytes(b"stale")
+    crashed_early = staging / "write-crashed-early"
+    crashed_early.mkdir()
 
-        :param source: path to rename
-        :param target: new location
-        :return: renamed path if still present
+    write_table = pq.write_table
+    active_dir_seen: list[Path] = []
+
+    def pause_while_other_process_writes(table, handle, **kwargs):
+        """Run a separate writer process while the outer writer holds its lock.
+
+        :param table: rows prepared by the outer writer
+        :param handle: open staging file of the outer writer
+        :param kwargs: Parquet write options
         """
-        if source == stale:
-            stale.unlink()
-        return replace(source, target)
+        active_dirs = _staging_run_dirs(data_dir)
+        assert len(active_dirs) == 1
+        active_dir = active_dirs[0]
+        active_dir_seen.append(active_dir)
 
-    monkeypatch.setattr(Path, "replace", replace_after_cleanup)
-    write_daily(merged.iloc[:1], tmp_path, DAY)
+        # Re-seed orphans right before the competing process starts so the
+        # competing process actually sweeps them while outer holds its lock.
+        orphan = staging / "write-orphan-during-overlap"
+        (orphan / "partition").mkdir(parents=True)
+        (orphan / ".lock").touch()
+        (orphan / "partition" / "daily.parquet").write_bytes(b"orphan")
 
+        with monkeypatch.context() as patch:
+            patch.setattr(output.pq, "write_table", write_table)
+            proc = _run_writer_subprocess("daily", merged.iloc[:2], data_dir, tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        assert not orphan.exists()
+        assert active_dir.exists()
+
+        write_table(table, handle, **kwargs)
+
+    monkeypatch.setattr(output.pq, "write_table", pause_while_other_process_writes)
+    path = write_daily(merged.iloc[:1], data_dir, DAY)
+
+    assert not crashed_locked.exists()
+    assert not crashed_early.exists()
+    assert len(active_dir_seen) == 1
+    assert _staging_run_dirs(data_dir) == []
     assert list(path.parent.iterdir()) == [path]
     assert pq.ParquetFile(path).read().num_rows == 1
 
