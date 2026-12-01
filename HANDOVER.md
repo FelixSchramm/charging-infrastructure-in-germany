@@ -1,7 +1,7 @@
 ---
-next_role: REVIEWER
-current_issue: 64
-current_pr: 101
+next_role: WORKER
+current_issue: 65
+current_pr: null
 integration_branch: agents/afir
 issues: [64, 65, 66, 67, 68, 69, 70, 71, 72, 96, 73, 75, 74, 76, 78, 77, 79, 80, 81, 82, 83, 84, 85, 86, 87, 94, 88, 89, 90]
 ---
@@ -13,15 +13,15 @@ Updated after every completed Worker and Reviewer session.
 
 ## Done
 
-- (nothing yet — relay initialized)
+- #64 docs(afir): AFIR datasets, state model, paths, ADR deviation — PR #101 merged into `agents/afir`, issue closed.
 
 ## In progress
 
-- #64 docs(afir): AFIR datasets, state model, paths, ADR deviation — PR #101 (branch `issue-64-afir-docs-model`), docs only, tests and ruff green.
+- (nothing)
 
 ## Next step
 
-- `REVIEWER`: review and merge PR #101 for issue #64, close #64, then hand over to `WORKER` for #65.
+- `WORKER`: start issue #65, synthetic DATEX II v3 fixtures (branch `issue-65-<slug>` from `agents/afir`, PR against `agents/afir`). Data model and paths are in `04_documents/data-model.md`.
 
 ## Open questions / decisions taken
 
