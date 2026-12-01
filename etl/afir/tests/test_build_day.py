@@ -1,0 +1,770 @@
+"""End-to-end and unit tests for the AFIR build_day CLI (etl/afir/build_day.py)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import subprocess
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import pyarrow.parquet as pq
+import pytest
+
+from etl.afir import build_day as build_day_mod
+from etl.afir.build_day import EVENT_SCHEMA, build_day, build_range, main
+from etl.afir.collector.client import FetchResult
+from etl.afir.collector.config import Subscription
+from etl.afir.collector.fetchlog import FetchLogResult, append_fetchlog
+from etl.afir.collector.raw import append_raw
+from etl.afir.coverage import day_bounds_utc
+from etl.afir.events import EVENT_COLUMNS
+from etl.afir.output import DAILY_SCHEMA, STATE_SCHEMA
+from etl.afir.retention import read_last_built_day
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FIXTURES = Path(__file__).parent / "fixtures"
+
+DAY1 = date(2026, 11, 30)
+DAY2 = date(2026, 12, 1)
+DAY3 = date(2026, 12, 2)
+
+STAT_OFFER = "stat-fiktiv"
+DYN_OFFER = "dyn-fiktiv"
+
+EVSE_1 = "DE*SYA*E1001*1"
+EVSE_2 = "DE*SYA*E1001*2"
+EVSE_4 = "DE*SYB*E2001*1"
+
+
+def _sub(offer_id: str, kind: str, sub_id: str = "101") -> Subscription:
+    """Build a synthetic :class:`Subscription` for test raw writes.
+
+    :param offer_id: offer identifier
+    :param kind: ``"dyn"`` or ``"stat"``
+    :param sub_id: numeric subscription id
+    :return: validated subscription
+    """
+    return Subscription(
+        offer_id=offer_id,
+        subscription_id=sub_id,
+        kind=kind,
+        operator="Fiktiv",
+    )
+
+
+def _write_raw_bytes(
+    data_dir: Path,
+    sub: Subscription,
+    body: bytes,
+    fetched_at: datetime,
+    *,
+    source: str | None = None,
+    received_at: str | None = None,
+    seq: int | None = None,
+) -> Path:
+    """Append one raw package in #70 format.
+
+    :param data_dir: test data directory
+    :param sub: subscription metadata
+    :param body: raw payload bytes
+    :param fetched_at: timezone-aware arrival timestamp
+    :param source: optional push source tag
+    :param received_at: optional nanosecond UTC timestamp string
+    :param seq: optional push sequence number
+    :return: written hourly file path
+    """
+    result = FetchResult(
+        outcome="data",
+        body=body,
+        http_status=200,
+        content_type="application/json",
+    )
+    return append_raw(
+        data_dir,
+        sub,
+        result,
+        fetched_at,
+        source=source,
+        received_at=received_at,
+        seq=seq,
+    ).path
+
+
+def _write_alive_fetchlog(
+    data_dir: Path,
+    day: date,
+    offer_ids: list[str],
+    *,
+    skip_minutes: set[int] | None = None,
+    reset_minutes: set[int] | None = None,
+) -> None:
+    """Write minute-level #71 fetchlog entries covering one Berlin day.
+
+    :param data_dir: test data directory
+    :param day: ``Europe/Berlin`` calendar day
+    :param offer_ids: dynamic offer IDs to record
+    :param skip_minutes: minute offsets from Berlin midnight to omit (outage)
+    :param reset_minutes: minute offsets where ``reset=True`` is logged
+    """
+    start_utc, end_utc = day_bounds_utc(day)
+    n_minutes = int((end_utc - start_utc).total_seconds()) // 60
+    skipped = skip_minutes or set()
+    resets = reset_minutes or set()
+
+    for idx in range(n_minutes):
+        if idx in skipped:
+            continue
+        run_at = start_utc + timedelta(minutes=idx, seconds=10)
+        results = [
+            FetchLogResult(
+                offer_id=offer_id,
+                subscription_id=str(100 + pos),
+                kind="dyn",
+                final_outcome="not_modified",
+                packages=0,
+                reset=(idx in resets),
+                http_status=304,
+            )
+            for pos, offer_id in enumerate(offer_ids, start=1)
+        ]
+        append_fetchlog(data_dir, run_at, results)
+
+
+def _seed_two_day_fixtures(data_dir: Path) -> None:
+    """Populate a mini data directory from the synthetic fixtures for two Berlin days.
+
+    Day 1 (``2026-11-30``): ``stat_small.json`` and ``00_snapshot.json`` through
+    ``04_delta.json`` arriving 23:30-23:50 CET (22:30-22:50 UTC).
+    Day 2 (``2026-12-01``): ``05_delta.json`` arriving 00:00:13 CET
+    (``2026-11-30 23:00:13 UTC``, UTC day ``d - 1``).
+
+    :param data_dir: test data directory
+    """
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+
+    _write_raw_bytes(
+        data_dir,
+        stat_sub,
+        (FIXTURES / "stat_small.json").read_bytes(),
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    for path in sorted((FIXTURES / "dyn_sequence").glob("*.json")):
+        raw_bytes = path.read_bytes()
+        doc = json.loads(raw_bytes)
+        gen_ts = doc["messageContainer"]["exchangeInformation"]["dynamicInformation"][
+            "messageGenerationTimestamp"
+        ]
+        fetched_at = datetime.fromisoformat(gen_ts) + timedelta(seconds=1)
+        _write_raw_bytes(data_dir, dyn_sub, raw_bytes, fetched_at)
+
+    _write_alive_fetchlog(data_dir, DAY1, [DYN_OFFER])
+    _write_alive_fetchlog(data_dir, DAY2, [DYN_OFFER])
+
+
+def _make_snapshot_payload(
+    *,
+    pub_time: str,
+    point_status: dict[str, tuple[str, str]],
+    protocol: str = "snapshotPull",
+) -> bytes:
+    """Create a minimal valid DATEX II v3 payload based on ``dyn_snapshot.json``.
+
+    :param pub_time: ISO-8601 ``publicationTime`` string
+    :param point_status: mapping ``refill_point_idg -> (raw_status, lastUpdated)``
+    :param protocol: ``codedExchangeProtocol`` value (``snapshotPull``/``deltaPull``)
+    :return: UTF-8 JSON bytes
+    """
+    doc = json.loads((FIXTURES / "dyn_snapshot.json").read_text(encoding="utf-8"))
+    doc["messageContainer"]["exchangeInformation"]["exchangeContext"][
+        "codedExchangeProtocol"
+    ]["value"] = protocol
+    doc["messageContainer"]["exchangeInformation"]["dynamicInformation"][
+        "messageGenerationTimestamp"
+    ] = pub_time
+
+    pub = doc["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]
+    pub["publicationTime"] = pub_time
+
+    new_sites = []
+    for site in pub["energyInfrastructureSiteStatus"]:
+        new_stations = []
+        for station in site["energyInfrastructureStationStatus"]:
+            new_points = []
+            for wrapper in station["refillPointStatus"]:
+                pt = wrapper["aegiElectricChargingPointStatus"]
+                point_id = pt["reference"]["idG"]
+                if point_id in point_status:
+                    status_val, updated_ts = point_status[point_id]
+                    pt = copy.deepcopy(pt)
+                    pt["status"]["value"] = status_val
+                    pt["lastUpdated"] = updated_ts
+                    pt.pop("energyRateUpdate", None)
+                    new_points.append({"aegiElectricChargingPointStatus": pt})
+            if new_points:
+                station_copy = copy.deepcopy(station)
+                station_copy["lastUpdated"] = pub_time
+                station_copy["refillPointStatus"] = new_points
+                new_stations.append(station_copy)
+        if new_stations:
+            site_copy = copy.deepcopy(site)
+            site_copy["lastUpdated"] = pub_time
+            site_copy["energyInfrastructureStationStatus"] = new_stations
+            new_sites.append(site_copy)
+    pub["energyInfrastructureSiteStatus"] = new_sites
+    return json.dumps(doc).encode("utf-8")
+
+
+def test_event_schema_matches_events_module():
+    """``EVENT_SCHEMA`` must stay aligned with ``events.EVENT_COLUMNS``."""
+    assert EVENT_SCHEMA.names == EVENT_COLUMNS
+
+
+def test_end_to_end_two_consecutive_days_with_carry_in_and_idempotency(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Build two consecutive Berlin days from fixtures; check carry-in and reruns."""
+    _seed_two_day_fixtures(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger="etl.afir.build_day"):
+        summaries = build_range(DAY1, DAY2, tmp_path)
+
+    assert [s.day for s in summaries] == [DAY1, DAY2]
+
+    # --- Day 1 (2026-11-30, no carry-in) ---
+    s1 = summaries[0]
+    assert s1.evse_count == 3
+    assert s1.packages_total == 5
+    assert s1.snapshots == 1
+    assert s1.deltas == 4
+    assert s1.events_count > 0
+    assert s1.mean_coverage_pct is not None and s1.mean_coverage_pct > 0
+    assert s1.events_path == (
+        tmp_path
+        / "curated"
+        / "afir_events"
+        / "year=2026"
+        / "month=11"
+        / "events_2026-11-30.parquet"
+    )
+    assert s1.daily_path == (
+        tmp_path / "curated" / "afir_daily" / "date=2026-11-30" / "daily.parquet"
+    )
+    assert s1.state_path == (
+        tmp_path / "state" / "afir_state" / "date=2026-11-30" / "state.parquet"
+    )
+
+    assert pq.read_schema(s1.events_path).equals(EVENT_SCHEMA)
+    assert pq.read_schema(s1.daily_path).equals(DAILY_SCHEMA)
+    assert pq.read_schema(s1.state_path).equals(STATE_SCHEMA)
+    events_meta = pq.ParquetFile(s1.events_path).metadata
+    assert events_meta.row_group(0).column(0).compression == "ZSTD"
+
+    daily1 = pd.read_parquet(s1.daily_path).set_index("evse_id")
+    # Point 1: available 23:10-23:40:08, charging 23:40:08-24:00 (1 session)
+    assert daily1.loc[EVSE_1, "occupancy_count"] == 1
+    assert daily1.loc[EVSE_1, "occupied_min"] == 20
+    assert daily1.loc[EVSE_1, "available_min"] == 30
+    assert daily1.loc[EVSE_1, "unknown_min"] == 1390
+    # Point 2: price changed 0.57 -> 0.62
+    assert daily1.loc[EVSE_2, "price_kwh_min"] == pytest.approx(0.57)
+    assert daily1.loc[EVSE_2, "price_kwh_max"] == pytest.approx(0.62)
+    assert daily1.loc[EVSE_2, "price_change_count"] == 1
+    # Point 4: charging only 20 s (< 30 s) -> 0 sessions
+    assert daily1.loc[EVSE_4, "occupancy_count"] == 0
+    # Point 3 without EVSE-ID is preserved in state, omitted from daily
+    state1 = pd.read_parquet(s1.state_path)
+    assert len(state1) == 4
+    assert state1["evse_id"].isna().sum() == 1
+
+    # --- Day 2 (2026-12-01, carry-in from Day 1 + 05_delta in UTC day d-1 23Z) ---
+    s2 = summaries[1]
+    assert s2.evse_count == 3
+    assert s2.packages_total == 1
+    assert s2.snapshots == 0
+    assert s2.deltas == 1
+    assert s2.events_count == 2
+    assert s2.mean_coverage_pct == pytest.approx(100.0)
+    assert s2.events_path == (
+        tmp_path
+        / "curated"
+        / "afir_events"
+        / "year=2026"
+        / "month=12"
+        / "events_2026-12-01.parquet"
+    )
+    assert read_last_built_day(tmp_path) == DAY2
+
+    daily2 = pd.read_parquet(s2.daily_path).set_index("evse_id")
+    # Point 1 carried in charging across midnight, freed at 00:00:05 (not a new session)
+    assert daily2.loc[EVSE_1, "occupancy_count"] == 0
+    assert daily2.loc[EVSE_1, "available_min"] == 1440
+    assert daily2.loc[EVSE_1, "unknown_min"] == 0
+    assert daily2.loc[EVSE_1, "coverage_pct"] == pytest.approx(100.0)
+    # Point 2 stayed charging with 0.62 EUR/kWh purely from carry-in (no Day 2 delta)
+    assert daily2.loc[EVSE_2, "occupied_min"] == 1440
+    assert daily2.loc[EVSE_2, "price_kwh_min"] == pytest.approx(0.62)
+    assert daily2.loc[EVSE_2, "price_kwh_max"] == pytest.approx(0.62)
+    assert daily2.loc[EVSE_2, "price_change_count"] == 0
+    # Point 4 received reserved (lastUpdated 23:59:58, applied from 00:00)
+    assert daily2.loc[EVSE_4, "occupied_min"] == 1440
+    assert daily2.loc[EVSE_4, "occupancy_count"] == 0
+
+    # Summary log lines must contain EVSE, packages (snapshots/deltas), events,
+    # mean coverage, and duration.
+    summary_logs = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.getMessage().startswith("Built AFIR day")
+    ]
+    assert len(summary_logs) == 2
+    assert "evse=3" in summary_logs[0]
+    assert "packages=5 (snapshots=1, deltas=4)" in summary_logs[0]
+    assert "events=" in summary_logs[0]
+    assert "mean_coverage=" in summary_logs[0]
+    assert "duration=" in summary_logs[0]
+
+    # --- Re-running Day 2 changes nothing ---
+    before_events = pd.read_parquet(s2.events_path)
+    before_daily = pd.read_parquet(s2.daily_path)
+    before_state = pd.read_parquet(s2.state_path)
+
+    s2_rerun = build_day(DAY2, tmp_path)
+    assert s2_rerun.events_count == s2.events_count
+    assert list(s2.events_path.parent.iterdir()) == [s2.events_path]
+    assert list(s2.daily_path.parent.iterdir()) == [s2.daily_path]
+    assert list(s2.state_path.parent.iterdir()) == [s2.state_path]
+    pd.testing.assert_frame_equal(pd.read_parquet(s2.events_path), before_events)
+    pd.testing.assert_frame_equal(pd.read_parquet(s2.daily_path), before_daily)
+    after_state = pd.read_parquet(s2.state_path)
+    pd.testing.assert_frame_equal(after_state, before_state)
+    assert after_state.attrs == before_state.attrs
+
+    # Recomputing an earlier day must not move state/last_built_day backwards.
+    build_day(DAY1, tmp_path)
+    assert read_last_built_day(tmp_path) == DAY2
+
+
+def test_day_with_chain_break_marks_unknown_until_next_snapshot(tmp_path: Path):
+    """A fetchlog gap invalidates the delta chain until a snapshot restores it."""
+    _seed_two_day_fixtures(tmp_path)
+    build_day(DAY1, tmp_path)
+
+    # Day 3 scenario on DAY2: replace DAY2 fetchlog with a 90-minute outage
+    # (02:00-03:30 Berlin, minutes 120..209) plus a cursor reset at 03:30 Berlin.
+    for path in (tmp_path / "raw" / "afir" / "fetchlog").rglob("*.jsonl"):
+        path.unlink()
+    _write_alive_fetchlog(tmp_path, DAY1, [DYN_OFFER])
+    _write_alive_fetchlog(
+        tmp_path,
+        DAY2,
+        [DYN_OFFER],
+        skip_minutes=set(range(120, 210)),
+        reset_minutes={210},
+    )
+
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+    # Delta during/right after gap (03:35 CET = 02:35 UTC): must stay unknown
+    delta_after_gap = _make_snapshot_payload(
+        pub_time="2026-12-01T03:35:00+01:00",
+        point_status={
+            "a3000000-0000-4000-8000-000000000001": (
+                "charging",
+                "2026-12-01T03:35:00+01:00",
+            )
+        },
+        protocol="deltaPull",
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        delta_after_gap,
+        datetime(2026, 12, 1, 2, 35, 1, tzinfo=timezone.utc),
+    )
+
+    # Revalidating snapshot at 06:00 CET (05:00 UTC) restores valid=True
+    reval_snapshot = _make_snapshot_payload(
+        pub_time="2026-12-01T06:00:00+01:00",
+        point_status={
+            "a3000000-0000-4000-8000-000000000001": (
+                "available",
+                "2026-12-01T06:00:00+01:00",
+            ),
+            "a3000000-0000-4000-8000-000000000002": (
+                "charging",
+                "2026-12-01T06:00:00+01:00",
+            ),
+        },
+        protocol="snapshotPull",
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        reval_snapshot,
+        datetime(2026, 12, 1, 5, 0, 1, tzinfo=timezone.utc),
+    )
+
+    summary = build_day(DAY2, tmp_path)
+    assert summary.snapshots == 1
+    assert summary.deltas == 2
+
+    events2 = pd.read_parquet(summary.events_path)
+    assert (events2["source"] == "gap").any()
+
+    daily2 = pd.read_parquet(summary.daily_path).set_index("evse_id")
+    # Point 1: known 00:00-02:00 (120 min) + 06:00-24:00 (1080 min); gap+invalid
+    # delta 02:00-06:00 = 240 unknown min.
+    assert daily2.loc[EVSE_1, "unknown_min"] == 240
+    assert daily2.loc[EVSE_1, "available_min"] == 1200
+    assert daily2.loc[EVSE_1, "coverage_pct"] == pytest.approx(100 * 1200 / 1440)
+    # Point 4 was absent from the revalidating snapshot -> stays unknown 02:00-24:00
+    assert daily2.loc[EVSE_4, "unknown_min"] == 1320
+
+    state2 = pd.read_parquet(summary.state_path)
+    assert DYN_OFFER in state2.attrs["afir_events"]["last_gap"]
+    p4_valid = state2.loc[state2["evse_id"] == EVSE_4, "valid"].item()
+    p1_valid = state2.loc[state2["evse_id"] == EVSE_1, "valid"].item()
+    assert p4_valid is False
+    assert p1_valid is True
+
+
+def test_latest_static_selection_respects_day_end_and_skips_corrupt(tmp_path: Path):
+    """Latest static package before day end wins; future and corrupt ones skip."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+
+    stat_v1 = json.loads((FIXTURES / "stat_small.json").read_text(encoding="utf-8"))
+    # Set price of point 1 to 0.41 in older static package (2 days earlier)
+    pt1_rate = stat_v1["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]["energyInfrastructureStation"][0][
+        "refillPoint"
+    ][
+        0
+    ][
+        "aegiElectricChargingPoint"
+    ][
+        "electricEnergy"
+    ][
+        0
+    ][
+        "energyRate"
+    ][
+        0
+    ][
+        "energyPrice"
+    ][
+        0
+    ]
+    pt1_rate["value"] = 0.41
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        json.dumps(stat_v1).encode("utf-8"),
+        datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    # Newer valid package on DAY1 morning (0.49 EUR/kWh) + corrupt record in same hour
+    stat_v2 = copy.deepcopy(stat_v1)
+    stat_v2["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]["energyInfrastructureStation"][0][
+        "refillPoint"
+    ][
+        0
+    ][
+        "aegiElectricChargingPoint"
+    ][
+        "electricEnergy"
+    ][
+        0
+    ][
+        "energyRate"
+    ][
+        0
+    ][
+        "energyPrice"
+    ][
+        0
+    ][
+        "value"
+    ] = 0.49
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        json.dumps(stat_v2).encode("utf-8"),
+        datetime(2026, 11, 30, 8, 10, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        b"<xml>not-json</xml>",
+        datetime(2026, 11, 30, 8, 20, 0, tzinfo=timezone.utc),
+    )
+
+    # Future static package at 23:10 UTC (= 2026-12-01 00:10 CET -> belongs to DAY2!)
+    stat_v3 = copy.deepcopy(stat_v1)
+    stat_v3["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]["energyInfrastructureStation"][0][
+        "refillPoint"
+    ][
+        0
+    ][
+        "aegiElectricChargingPoint"
+    ][
+        "electricEnergy"
+    ][
+        0
+    ][
+        "energyRate"
+    ][
+        0
+    ][
+        "energyPrice"
+    ][
+        0
+    ][
+        "value"
+    ] = 0.77
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        json.dumps(stat_v3).encode("utf-8"),
+        datetime(2026, 11, 30, 23, 10, 0, tzinfo=timezone.utc),
+    )
+
+    # Dynamic snapshot on DAY1
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        (FIXTURES / "dyn_snapshot.json").read_bytes(),
+        datetime(2026, 11, 30, 22, 31, 0, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY1, [DYN_OFFER])
+
+    summary = build_day(DAY1, tmp_path)
+    daily1 = pd.read_parquet(summary.daily_path).set_index("evse_id")
+    assert daily1.loc[EVSE_1, "price_kwh_min"] == pytest.approx(0.49)
+
+
+def test_multiple_offers_with_quiet_carry_in_day_and_push_nanoseconds(tmp_path: Path):
+    """Per-offer processing handles multiple offers, push timestamps, quiet days."""
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-a", "stat", "100"),
+        (FIXTURES / "stat_small.json").read_bytes(),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-tesla", "stat", "101"),
+        (FIXTURES / "stat_tesla_like.json").read_bytes(),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    _write_raw_bytes(
+        tmp_path,
+        _sub("dyn-a", "dyn", "200"),
+        (FIXTURES / "dyn_snapshot.json").read_bytes(),
+        datetime(2026, 11, 30, 22, 31, 0, tzinfo=timezone.utc),
+        source="push",
+        received_at="2026-11-30T22:31:00.123456789+00:00",
+        seq=1,
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("dyn-tesla", "dyn", "201"),
+        (FIXTURES / "dyn_tesla_like.json").read_bytes(),
+        datetime(2026, 11, 30, 14, 0, 1, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY1, ["dyn-a", "dyn-tesla"])
+    # Day 2: zero raw files for both offers, still alive -> carry-in fills rows
+    _write_alive_fetchlog(tmp_path, DAY2, ["dyn-a", "dyn-tesla"])
+
+    s1, s2 = build_range(DAY1, DAY2, tmp_path)
+    daily1 = pd.read_parquet(s1.daily_path)
+    daily2 = pd.read_parquet(s2.daily_path)
+
+    assert set(daily1["offer_id"]) == {"dyn-a", "dyn-tesla"}
+    assert set(daily2["offer_id"]) == {"dyn-a", "dyn-tesla"}
+    assert len(daily2) == len(daily1)
+    assert s2.packages_total == 0
+    assert s2.events_count == 0
+    # Known points (available/occupied) carry full 100% coverage across the quiet day,
+    # while points whose snapshot status was "unknown" remain at 0%.
+    known_day2 = daily2[daily2["evse_id"].isin([EVSE_1, EVSE_2])]
+    assert known_day2["coverage_pct"].tolist() == pytest.approx([100.0, 100.0])
+    tesla_day2 = daily2[daily2["offer_id"] == "dyn-tesla"]
+    assert (tesla_day2["occupied_min"] == 1440).any()
+
+
+def test_corrupt_dynamic_record_is_skipped_and_empty_day_writes_valid_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Corrupt dynamic bodies are skipped with warnings; an empty day still succeeds."""
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        b"not valid json {{{",
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="etl.afir.build_day"):
+        summary = build_day(DAY1, tmp_path)
+
+    assert any(
+        "Skipping unreadable raw payload" in r.getMessage() for r in caplog.records
+    )
+    assert summary.evse_count == 0
+    assert summary.packages_total == 0
+    assert summary.events_count == 0
+    assert summary.mean_coverage_pct is None
+    assert pq.ParquetFile(summary.events_path).read().num_rows == 0
+    assert pq.ParquetFile(summary.daily_path).read().num_rows == 0
+    assert pq.ParquetFile(summary.state_path).read().num_rows == 0
+    assert read_last_built_day(tmp_path) == DAY1
+
+
+def test_dst_spring_and_autumn_days_cover_exact_berlin_hours(tmp_path: Path):
+    """DST transition days (23 h and 25 h) read the exact UTC boundary hours."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        (FIXTURES / "stat_small.json").read_bytes(),
+        datetime(2026, 3, 28, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    # Spring forward: 2026-03-29 Europe/Berlin = [23:00Z, 22:00Z) (23 h = 1380 min)
+    spring_day = date(2026, 3, 29)
+    spring_snap = _make_snapshot_payload(
+        pub_time="2026-03-29T00:05:00+01:00",
+        point_status={
+            "a3000000-0000-4000-8000-000000000001": (
+                "available",
+                "2026-03-28T23:00:00+00:00",
+            )
+        },
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        spring_snap,
+        datetime(2026, 3, 28, 23, 5, 0, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, spring_day, [DYN_OFFER])
+
+    s_spring = build_day(spring_day, tmp_path)
+    daily_spring = pd.read_parquet(s_spring.daily_path).set_index("evse_id")
+    assert daily_spring.loc[EVSE_1, "available_min"] == 1380
+
+    # Fall back: 2026-10-25 Europe/Berlin = [22:00Z, 23:00Z) (25 h = 1500 min)
+    autumn_day = date(2026, 10, 25)
+    autumn_snap = _make_snapshot_payload(
+        pub_time="2026-10-25T00:05:00+02:00",
+        point_status={
+            "a3000000-0000-4000-8000-000000000001": (
+                "available",
+                "2026-10-24T22:00:00+00:00",
+            )
+        },
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        autumn_snap,
+        datetime(2026, 10, 24, 22, 5, 0, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, autumn_day, [DYN_OFFER])
+
+    s_autumn = build_day(autumn_day, tmp_path)
+    daily_autumn = pd.read_parquet(s_autumn.daily_path).set_index("evse_id")
+    assert daily_autumn.loc[EVSE_1, "available_min"] == 1500
+
+
+def test_last_built_day_not_updated_when_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failed state write must leave ``state/last_built_day`` untouched."""
+    _seed_two_day_fixtures(tmp_path)
+
+    def fail_write_state(*args, **kwargs):
+        """Simulate a disk failure when writing the end state."""
+        raise OSError("disk full")
+
+    monkeypatch.setattr(build_day_mod, "write_state", fail_write_state)
+    with pytest.raises(OSError, match="disk full"):
+        build_day(DAY1, tmp_path)
+
+    assert read_last_built_day(tmp_path) is None
+
+
+def test_cli_range_validation_and_env_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CLI handles valid runs, AFIR_DATA_DIR fallback, and invalid arguments."""
+    _seed_two_day_fixtures(tmp_path)
+
+    # Invalid date formats and reversed range return exit code 2
+    assert main(["--date", "20261130", "--data-dir", str(tmp_path)]) == 2
+    assert main(["--date", "2026-13-01", "--data-dir", str(tmp_path)]) == 2
+    assert (
+        main(
+            [
+                "--date",
+                "2026-12-02",
+                "--until",
+                "2026-12-01",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+
+    # Invalid AFIR_CURSOR_MAX_AGE_MIN yields ConfigError -> exit code 2
+    monkeypatch.setenv("AFIR_CURSOR_MAX_AGE_MIN", "0")
+    assert main(["--date", "2026-11-30", "--data-dir", str(tmp_path)]) == 2
+    monkeypatch.delenv("AFIR_CURSOR_MAX_AGE_MIN")
+
+    # AFIR_DATA_DIR fallback without --data-dir
+    monkeypatch.setenv("AFIR_DATA_DIR", str(tmp_path))
+    assert main(["--date", "2026-11-30", "--until", "2026-12-01"]) == 0
+    assert read_last_built_day(tmp_path) == DAY2
+
+
+def test_cli_module_invocation_smoke(tmp_path: Path):
+    """Running ``python -m etl.afir.build_day`` as a subprocess succeeds."""
+    _seed_two_day_fixtures(tmp_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "etl.afir.build_day",
+            "--date",
+            DAY1.isoformat(),
+            "--until",
+            DAY2.isoformat(),
+            "--data-dir",
+            str(tmp_path),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert read_last_built_day(tmp_path) == DAY2
+    assert (
+        tmp_path / "curated" / "afir_daily" / "date=2026-12-01" / "daily.parquet"
+    ).is_file()
