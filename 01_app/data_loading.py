@@ -26,14 +26,33 @@ from config import (
 PROJECT_ROOT = Path(__file__).parent.parent
 
 # Object keys in the R2 bucket, written by the ETL scripts in etl/ (see
-# etl/r2_storage.md). Credentials come from environment variables, which
-# Streamlit Cloud fills from the app secrets.
+# etl/r2_storage.md). Credentials come from environment variables or the
+# Streamlit secrets (see _r2_setting).
 CHARGING_KEY = "bnetza/combined_ladestation_ladepunkt.parquet"
 KBA_KEY = "kba/kba_ev_bestand.parquet"
 SHAPEFILE = (
     PROJECT_ROOT
     / "02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp"
 )
+
+
+def _r2_setting(name: str) -> str:
+    """Return one R2 setting from the environment or the Streamlit secrets.
+
+    Locally the values come from ``.env`` (``uv run --env-file .env``), on
+    Streamlit Cloud from the app secrets.
+
+    :param name: variable name, e.g. ``R2_ENDPOINT``
+    :return: the configured value
+    :raises KeyError: if the setting is missing in both places
+    """
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        return st.secrets[name]
+    except (KeyError, FileNotFoundError, st.errors.StreamlitSecretNotFoundError) as exc:
+        raise KeyError(f"R2-Zugangsdaten fehlen: {name}") from exc
 
 
 def _read_r2_parquet(key: str) -> tuple[pd.DataFrame, str | None]:
@@ -44,12 +63,12 @@ def _read_r2_parquet(key: str) -> tuple[pd.DataFrame, str | None]:
     """
     client = boto3.client(
         "s3",
-        endpoint_url=os.environ["R2_ENDPOINT"],
-        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        endpoint_url=_r2_setting("R2_ENDPOINT"),
+        aws_access_key_id=_r2_setting("R2_ACCESS_KEY_ID"),
+        aws_secret_access_key=_r2_setting("R2_SECRET_ACCESS_KEY"),
         region_name="auto",
     )
-    obj = client.get_object(Bucket=os.environ["R2_BUCKET"], Key=key)
+    obj = client.get_object(Bucket=_r2_setting("R2_BUCKET"), Key=key)
     df = pd.read_parquet(BytesIO(obj["Body"].read()))
     return df, obj.get("Metadata", {}).get("datenstand")
 
