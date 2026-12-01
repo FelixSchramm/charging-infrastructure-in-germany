@@ -100,6 +100,38 @@ Damit jedes Paket genau einmal geladen wird, auch nach einem Neustart des Contai
 
 Das Schreiben ist atomar: temporäre Datei im selben Verzeichnis, `fsync`, dann `os.replace`; ein Stromausfall hinterlässt die alte oder die neue Datei, nie eine halbe. Fehlt die Datei, ist der Stand leer. Eine kaputte Datei (kein JSON, kein Objekt) ergibt ebenfalls einen leeren Stand plus Warnung, einzelne ungültige Einträge werden verworfen (Warnung mit Anzahl); die betroffenen Abos beginnen dann beim Snapshot. Meldungen enthalten nie die `subscription_id`. Schreibfehler (`OSError`) werden nicht verschluckt, damit ein Zeiger nie stillschweigend verloren geht.
 
+## Rohpakete (`collector/raw.py`)
+
+Die Rohdaten sind die Quelle für jede spätere Neuberechnung, deshalb wird jedes `data`-Paket unverändert gespeichert. Weil Delta-Angebote bis zu ein Paket pro Sekunde liefern, gibt es **keine Datei pro Paket** (bis zu 86.400 Dateien pro Tag und Angebot, schlecht für die microSD), sondern eine Datei pro Angebot und Stunde:
+
+```text
+<Datenverzeichnis>/raw/afir/<kind>/offer_id=<offer_id>/date=<YYYY-MM-DD>/<HH>Z.jsonl.gz
+```
+
+`<kind>` ist `dyn` oder `stat`, Datum und Stunde sind die Abrufzeit in **UTC** (auch wenn `fetched_at` mit anderem Offset übergeben wird). Jede Zeile der Datei ist ein JSON-Objekt:
+
+| Feld | Inhalt |
+|---|---|
+| `fetched_at` | Abrufzeit, UTC, auf Millisekunden (`2026-12-01T08:15:30.250+00:00`) |
+| `subscription_id` | Abo-ID als Text |
+| `last_modified`, `etag`, `content_type` | Antwort-Header, `null` wenn die API ihn nicht sendet |
+| `body` | unveränderter Paketinhalt als Text (JSON oder XML) |
+
+| Funktion | Zweck |
+|---|---|
+| `append_raw(data_dir, sub, result, fetched_at)` | hängt das Paket an die Stundendatei an und liefert `RawWrite(path, bytes_written)`; `bytes_written` ist die Größe des angehängten gzip-Members (komprimiert). Nur für Ergebnis `data` mit Body, sonst `ValueError`. `fetched_at` muss eine Zeitzone haben |
+| `iter_raw(path)` | liefert die Zeilen einer Stundendatei als Dictionaries in Schreibreihenfolge. Eine abgeschnittene letzte Zeile (Stromausfall) wird mit Warnung übersprungen statt abzubrechen |
+
+Jedes Paket wird als **eigenes gzip-Member** angehängt; eine gzip-Datei mit mehreren Membern liest jeder gzip-Leser als einen Strom (`gzip.decompress`, `zcat`). Die Zeile wird im Speicher komprimiert, mit einem einzigen `write` angehängt und danach mit `flush` und `os.fsync` auf den Datenträger geschrieben. Mehrere Pakete derselben Sekunde landen daher in Abrufreihenfolge in derselben Datei. `append_raw` wirft Schreibfehler (`OSError`) weiter: dann darf die Abrufschleife (#72) den Zeiger nicht speichern, das Paket wird erneut geladen.
+
+`body` wird als UTF-8 gelesen, Bytes, die kein gültiges UTF-8 sind (etwa XML in ISO-8859-1), bleiben mit `surrogateescape` verlustfrei erhalten. Aus dem gelesenen `body` lassen sich die Originalbytes mit `body.encode("utf-8", "surrogateescape")` zurückholen.
+
+`kind` und `offer_id` werden Verzeichnisnamen. `offer_id` ist freier Text aus der privaten Abo-Liste, deshalb erlaubt `append_raw` nur Buchstaben, Ziffern, `_`, `.` und `-` ohne führenden Punkt und wirft sonst `ValueError` (kein Ausbrechen aus dem Datenverzeichnis über `..` oder `/`).
+
+**Grenzen nach einem Stromausfall:** Ein Ausfall mitten im `write` hinterlässt ein abgeschnittenes letztes Member. `iter_raw` gibt dann alle lesbaren Zeilen davor zurück und überspringt den Rest. Hängt der Collector danach in derselben Stunde weitere Pakete an, liegt das abgeschnittene Member mitten in der Datei: `iter_raw` hört an dieser Stelle mit einer Warnung auf und liefert die späteren Pakete derselben Stundendatei nicht. Die Bytes bleiben in der Datei; ein Leser, der am nächsten gzip-Kopf (`1f 8b`) neu aufsetzt, könnte sie zurückholen (nicht umgesetzt). Zeilen, die ein vollständiges Member bilden, aber kein JSON-Objekt sind, werden einzeln übersprungen.
+
+**Reihenfolge für die Abrufschleife (#72):** erst `append_raw`, danach `save_cursor` (#69). Die inhaltsbasierte Duplikaterkennung für Anbieter ohne ETag (Hintergrund von #69) ist nicht Teil dieses Moduls.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
