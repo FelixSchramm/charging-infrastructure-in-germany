@@ -53,6 +53,32 @@ Die echte Abo-Liste liegt nie im Repository (`subscriptions.json` steht in `.git
 
 Jeder Fehler (Datei nicht lesbar, kein gültiges JSON, kein Array, fehlendes oder unbekanntes Feld, unbekanntes `kind`/`mode`, `push` bei `stat`, nicht numerische oder doppelte `subscription_id`) löst `ConfigError` mit Position (`subscriptions[2]`) und Feldnamen aus. Der Wert der `subscription_id` steht bewusst nicht in der Meldung. Eine leere Liste ist gültig. Unbekannte Felder werden abgelehnt, damit ein Tippfehler wie `mdoe` nicht stillschweigend `pull` bedeutet.
 
+## Abruf eines Pakets (`collector/client.py`)
+
+`fetch_one(sub, cursor, config)` führt genau **einen** Request für ein Abo aus. Die Mobilithek liefert pro Request ein Paket aus ihrem Puffer; die Schleife, die alle neuen Pakete abholt, folgt in #72. `config` ist die `CollectorConfig` aus `config.py` (`base_url`, `cert_file`, `key_file`), die Abo-ID kommt aus `Subscription.subscription_id`.
+
+Der Request ist `GET <AFIR_BASE_URL>?subscriptionID=<id>` mit Client-Zertifikat (mTLS, PEM) und 20 s Timeout. Der Standardendpunkt ist `.../v1.0/subscription/datexv3` (am 30.11.2026 getestet). Mit `.../api/V1.0/subscription?subscriptionID=` antwortet die Mobilithek mit der HTML-Startseite und Status 200, deshalb wird bei Status 200 auch der `Content-Type` geprüft.
+
+| Header | Wert |
+|---|---|
+| `Accept-Encoding` | `gzip` (Pflicht, sonst 406); `requests` entpackt, der Body wird später neu komprimiert (#70) |
+| `If-Modified-Since` | `cursor.last_modified`; ohne Zeiger (erster Abruf eines Abos) `Thu, 01 Jan 1970 00:00:00 GMT`, damit das älteste Paket im Puffer kommt, also der Snapshot |
+| `If-None-Match` | `cursor.etag`, nur wenn vorhanden; der Code funktioniert mit und ohne ETag |
+
+`Cursor(last_modified, etag=None)` beschreibt den Zeiger; Speicherung und Zurücksetzen folgen in #69.
+
+Das Ergebnis ist ein `FetchResult` mit `outcome`:
+
+| `outcome` | Bedingung | gefüllte Felder |
+|---|---|---|
+| `data` | Status 200, `Content-Type` `application/json`, `text/xml` oder `application/xml` (Parameter wie `;charset=UTF-8` sind erlaubt) und nicht leerer Body | `body` (Bytes), `last_modified`, `etag`, `content_type` (`last_modified`/`etag` sind `None`, wenn die API den Header nicht sendet) |
+| `not_modified` | 304 | `http_status` |
+| `empty` | 204 | `http_status` |
+| `unavailable` | 404: Abo unbekannt **oder** Zugriffsgrenze überschritten, beides nicht unterscheidbar | `http_status`, `message` |
+| `error` | alles andere: 200 mit anderem `Content-Type` (z. B. `text/html`) oder leerem Body, 400, 403, 406, 503, Timeout, Netzwerk- und Zertifikatsfehler | `message`, `http_status` (`None` ohne Antwort) |
+
+`fetch_one` löst bei Netzwerkproblemen keine Ausnahme aus, sondern liefert `error`, damit die Abrufschleife ein Abo isolieren kann. Die `message` enthält nie die URL und damit nie die `subscription_id`: bei `requests`-Fehlern steht nur der Name der Ausnahme darin. Der Aufruf nutzt `requests.get` ohne Session, jeder Request baut die TLS-Verbindung neu auf.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
