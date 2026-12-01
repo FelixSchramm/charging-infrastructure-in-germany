@@ -320,7 +320,7 @@ Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `occupied_min`, `available_mi
 - **Tagesbeginn:** Der Zustand ist der letzte Stand aus `carry_in`, aber nur mit `valid = True`. Ohne gültigen Carry-in ist der Punkt `unknown` bis zu seinem ersten Snapshot-Event. Ein Event vor Tagesbeginn setzt den Zustand ab Mitternacht: Ein Paket, das kurz nach Mitternacht abgerufen wird, kann einen Wechsel von vor Mitternacht melden, und nur der Lauf dieses Tages sieht das Paket (ebenso ein erster Snapshot mit altem `lastUpdated`).
 - **Kettenbruch:** Ein `gap`-Event macht den Punkt `unknown` und ungültig. Deltas bis zum nächsten Snapshot-Event ändern daran nichts, denn die Statusklasse eines ungültigen Punktes bleibt `unknown` (das gilt auch für ein erstes Delta ohne Carry-in).
 - **Ausfall des Angebots:** Minuten, in denen das Angebot laut `alive` nicht erreichbar war, zählen als `unknown`, auch innerhalb eines bekannten Zustands. Ein Angebot, das in `alive` fehlt, war nie erreichbar, der ganze Tag ist dann `unknown`.
-- **Auswahl der Punkte:** Es zählen nur Events und Carry-in-Zeilen mit `evse_id` (die Zahl der übrigen gehört in den Qualitätsbericht, #89). Events nach dem Tagesende werden ignoriert. Ein Punkt erscheint, wenn er ein Event oder eine Carry-in-Zeile hat. Ein Punkt, der in keiner der beiden Tabellen steht, hat keine Zeile; #82 kann ihn bei Bedarf aus den Stammdaten mit einem ganz `unknown`en Tag ergänzen. Dieselbe `evse_id` in zwei Angeboten ergibt zwei Zeilen.
+- **Auswahl der Punkte:** Es zählen nur Events und Carry-in-Zeilen mit `evse_id` (die Zahl der übrigen gehört in den Qualitätsbericht, #89). Events nach dem Tagesende werden ignoriert. Ein Punkt erscheint, wenn er ein Event oder eine Carry-in-Zeile hat. `output.py` übernimmt dieselbe Auswahl für die Tageszeile. Dieselbe `evse_id` in zwei Angeboten ergibt zwei Zeilen.
 
 ## Preise je Tag (`prices.py`)
 
@@ -334,6 +334,18 @@ Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `price_kwh_min`, `price_kwh_m
 - **Änderungen:** `price_change_count` zählt die Events des Tages, deren Betrag oder Währung vom bekannten Wert davor abweicht. Ein Preis, der erst bekannt wird (erster Snapshot, erster Tarif), ist keine Änderung, ebenso wenig ein Event, das den Preis wiederholt (Statuswechsel, `gap`, Revalidierung). Ein Event von vor Mitternacht, das erst nach Mitternacht ankommt, setzt den Preis ab Mitternacht, zählt aber nicht als Änderung dieses Tages.
 - **Währung:** `currency` ist die Währung der Preise des Tages. Fehlt sie in einem Zustand, bleibt sie die des anderen. Galten Preise eines Punktes in mehr als einer Währung, schreibt das Modul eine Warnung (Zahl der Punkte und ein Beispiel) und setzt `currency` und alle Beträge auf `None`, denn Beträge in verschiedenen Währungen lassen sich weder mitteln noch vergleichen. `price_change_count` bleibt erhalten.
 - **Zeitachse:** Wie in `daily.py`: Der Carry-in ist der Preis zu Tagesbeginn, ein Preis gilt bis zum nächsten Event desselben Punktes und wird an der Tagesgrenze geteilt (1380, 1440 oder 1500 Minuten). Die Events eines Punktes gelten in ihrer Reihenfolge; ein Event mit älterem `ts` als sein Vorgänger beginnt zur Zeit des Vorgängers, eines von vor dem Tag ab Mitternacht. `gap`-Events behalten den letzten Preis, ein Ausfall beendet ihn also nicht. Nur Punkte mit `evse_id` zählen, Events nach dem Tagesende werden ignoriert, und ein Punkt erscheint, wenn er ein Event oder eine Carry-in-Zeile hat.
+
+## Tageszeile und Endstand (`output.py`)
+
+| Funktion | Zweck |
+|---|---|
+| `merge_daily(minutes, prices, day)` | Verknüpft `state_minutes` und `daily_prices` für denselben Berliner Kalendertag über `(offer_id, evse_id)`, prüft, dass jede Kombination in beiden Tabellen genau einmal vorkommt, und ergänzt `date`. |
+| `write_daily(df, base_path, day)` | Schreibt die Tageszeilen aus `merge_daily` nach `curated/afir_daily/date=YYYY-MM-DD/daily.parquet`. |
+| `write_state(df, base_path, day)` | Schreibt `carry_out` aus `build_events` nach `state/afir_state/date=YYYY-MM-DD/state.parquet`. Am Folgetag wird dieser Endstand als Carry-in gelesen. |
+
+`base_path` bezeichnet das lokale Datenverzeichnis (`AFIR_DATA_DIR`). Die Writer liefern den Pfad der geschriebenen ZSTD-Parquet-Datei. Sie schreiben zuerst in ein temporäres Verzeichnis neben der Partition, ersetzen die fertige Datei atomar und räumen ältere Einträge derselben Partition auf.
+
+`DAILY_SCHEMA` speichert das Datum als `date32`, Minuten und Zähler als `int32`, Anteile und Preise als `float64` und Kennungen und Währung als Strings. Mehrere Partitionen lassen sich mit `pd.read_parquet(..., partitioning=None)` einlesen, sodass die Spalte `date` aus den Dateien stammt. `STATE_SCHEMA` erhält unter anderem `ts` als UTC-Zeitstempel und `valid` als booleschen Wert. `pandas.read_parquet` stellt beim Einlesen des Endstands auch `DataFrame.attrs["afir_events"]` für die Zustandsfortschreibung wieder her.
 
 ## Container und Deploy (`deploy/`)
 
