@@ -40,6 +40,7 @@ Im aktuellen Grundgerüst (#66) prüft und protokolliert `main.py` lediglich das
 | `AFIR_BASE_URL` | `https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3` | Endpunkt ohne Query-String |
 | `AFIR_POLL_SECONDS` | `30` | Pause zwischen zwei Pull-Durchgängen (ganze Zahl ≥ 1) |
 | `AFIR_MAX_PACKAGES_PER_DRAIN` | `500` | Paketlimit je Abo und Durchgang (ganze Zahl ≥ 1) |
+| `AFIR_CURSOR_MAX_AGE_MIN` | `60` | ein gespeicherter Zeiger, dessen letzte Bestätigung länger her ist, wird zurückgesetzt (ganze Zahl ≥ 1, Minuten; [Zeiger](#zeiger-je-abo-collectorstatepy)) |
 
 Die echte Abo-Liste liegt nie im Repository (`subscriptions.json` steht in `.gitignore`), sondern auf dem Betriebsrechner. Vorlage mit drei fiktiven Einträgen: [`deploy/subscriptions.example.json`](deploy/subscriptions.example.json). `load_subscriptions(path)` erwartet ein JSON-Array von Objekten:
 
@@ -62,10 +63,10 @@ Der Request ist `GET <AFIR_BASE_URL>?subscriptionID=<id>` mit Client-Zertifikat 
 | Header | Wert |
 |---|---|
 | `Accept-Encoding` | `gzip` (Pflicht, sonst 406); `requests` entpackt, der Body wird später neu komprimiert (#70) |
-| `If-Modified-Since` | `cursor.last_modified`; ohne Zeiger (erster Abruf eines Abos) `Thu, 01 Jan 1970 00:00:00 GMT`, damit das älteste Paket im Puffer kommt, also der Snapshot |
+| `If-Modified-Since` | `cursor.last_modified`, nur wenn gesetzt; ohne Zeiger (erster Abruf eines Abos) `Thu, 01 Jan 1970 00:00:00 GMT`, damit das älteste Paket im Puffer kommt, also der Snapshot |
 | `If-None-Match` | `cursor.etag`, nur wenn vorhanden; der Code funktioniert mit und ohne ETag |
 
-`Cursor(last_modified, etag=None)` beschreibt den Zeiger; Speicherung und Zurücksetzen folgen in #69.
+`Cursor(last_modified=None, etag=None)` beschreibt den Zeiger. Der ETag ist der Hauptzeiger, `last_modified` der Ausweichweg für Anbieter ohne ETag; mindestens eines von beiden muss gesetzt sein (sonst `ValueError`). Ein Zeiger nur mit ETag sendet nur `If-None-Match`. Speicherung und Zurücksetzen stehen in `state.py` (unten).
 
 Das Ergebnis ist ein `FetchResult` mit `outcome`:
 
@@ -79,9 +80,29 @@ Das Ergebnis ist ein `FetchResult` mit `outcome`:
 
 `fetch_one` löst bei Netzwerkproblemen keine Ausnahme aus, sondern liefert `error`, damit die Abrufschleife ein Abo isolieren kann. Die `message` enthält nie die URL und damit nie die `subscription_id`: bei `requests`-Fehlern steht nur der Name der Ausnahme darin. Der Aufruf nutzt `requests.get` ohne Session, jeder Request baut die TLS-Verbindung neu auf.
 
+## Zeiger je Abo (`collector/state.py`)
+
+Damit jedes Paket genau einmal geladen wird, auch nach einem Neustart des Containers, speichert `state.py` den Zeiger (`Cursor`) je Abo in `<Datenverzeichnis>/state/cursor.json`. Die Datei ist ein JSON-Objekt, der Schlüssel ist die `subscription_id`:
+
+```json
+{"101": {"last_modified": "Mon, 30 Nov 2026 08:00:17 GMT", "etag": "\"Mon, 30 Nov 2026 08:00:17.148 GMT\"", "updated_at": "2026-12-01T08:00:00+00:00"}}
+```
+
+`etag` und `last_modified` sind `null`, wenn die API den Header nicht sendet (mindestens einer ist gesetzt). `updated_at` ist die UTC-Zeit des Abrufs, der den Zeiger zuletzt bestätigt hat.
+
+| Funktion | Zweck |
+|---|---|
+| `load_cursor(sub, config, now=None)` | liefert `CursorLookup(cursor, reset)`. Ist `updated_at` älter als `AFIR_CURSOR_MAX_AGE_MIN`, wird der Eintrag gelöscht und `reset=True` gemeldet: gepufferte Pakete können verfallen sein, der nächste Abruf beginnt beim Snapshot. Der Aufrufer vermerkt das als `reset` im Abrufprotokoll (#71) |
+| `save_cursor(sub, result, config, now=None)` | speichert den Zeiger eines `data`-Ergebnisses; jedes andere Ergebnis löst `ValueError` aus. Liefert die API weder ETag noch `Last-Modified`, bleibt der alte Zeiger, es gibt eine Warnung und `False` |
+| `touch_cursor(sub, config, now=None)` | setzt nur `updated_at` neu, nach `not_modified` oder `empty`. Sonst würde ein ruhiges Abo nach 60 Minuten zurückgesetzt, obwohl der letzte Abruf bestätigt hat, dass nichts Neueres existiert. Nicht für `error`/`unavailable` aufrufen |
+
+**Reihenfolge für die Abrufschleife (#72):** `save_cursor` erst aufrufen, **nachdem** das Paket in den Rohdaten liegt (#70). Bei einem Absturz dazwischen wird das Paket erneut geladen statt verloren.
+
+Das Schreiben ist atomar: temporäre Datei im selben Verzeichnis, `fsync`, dann `os.replace`; ein Stromausfall hinterlässt die alte oder die neue Datei, nie eine halbe. Fehlt die Datei, ist der Stand leer. Eine kaputte Datei (kein JSON, kein Objekt) ergibt ebenfalls einen leeren Stand plus Warnung, einzelne ungültige Einträge werden verworfen (Warnung mit Anzahl); die betroffenen Abos beginnen dann beim Snapshot. Meldungen enthalten nie die `subscription_id`. Schreibfehler (`OSError`) werden nicht verschluckt, damit ein Zeiger nie stillschweigend verloren geht.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
 - `deploy/Dockerfile.dockerignore`: begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus.
 - `deploy/docker-compose.yml`: definiert den Dienst `afir-collector` mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, `restart: unless-stopped`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` folgt in #88.
-- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN` und `AFIR_R2_*`).
+- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN` und `AFIR_R2_*`).
