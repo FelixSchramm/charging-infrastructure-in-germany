@@ -22,7 +22,7 @@ jobs:
         run: uv sync
 
       - name: Daten aktualisieren
-        run: uv run python scripts/update_data.py
+        run: uv run python etl/bnetza/update_data.py
 
       - name: Änderungen committen
         run: |

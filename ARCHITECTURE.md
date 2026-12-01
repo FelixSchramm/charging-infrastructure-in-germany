@@ -37,7 +37,7 @@ EV stock (KBA)    ──┘                     │                        │  
                             ┌──────────────────────────┐                       └──▶ SLOW PATH
                             │ GitHub repository        │                            DuckDB + httpfs,
                             │   01_app/       code     │                            range requests,
-                            │   scripts/      ingest   │                            partition pruning
+                            │   etl/          ingest   │                            partition pruning
                             │   02_data/manifest.json  │                            against curated/
                             └──────────────────────────┘                                 │
                                           │                                              │

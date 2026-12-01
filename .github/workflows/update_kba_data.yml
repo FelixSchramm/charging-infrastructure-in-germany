@@ -22,7 +22,7 @@ jobs:
         run: uv sync
 
       - name: KBA-Daten aktualisieren
-        run: uv run python scripts/update_kba_data.py
+        run: uv run python etl/kba/update_kba_data.py
 
       - name: Änderungen committen
         run: |

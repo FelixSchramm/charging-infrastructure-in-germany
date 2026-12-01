@@ -39,9 +39,12 @@ The project follows a clear and professional folder structure for organization a
 │   └── 03_computed_data/          # Processed parquet files read by the app
 │       ├── combined_ladestation_ladepunkt.parquet
 │       └── kba_ev_bestand.parquet
-├── scripts/
-│   ├── update_data.py             # Downloads BNetzA XLSX, writes the charging parquet
-│   └── update_kba_data.py         # Updates the KBA EV-stock parquet
+├── etl/
+│   ├── afir/                     # Mobilithek pipeline and provider field reports
+│   ├── bnetza/                   # Daily API, monthly XLSX and source measurement
+│   ├── kba/                      # EV-stock pipeline
+│   └── obelis/                   # Charging-session aggregation
+├── scripts/                       # Compatibility entry points for existing commands
 ├── 03_notebooks/                  # Optional: For initial data analysis and prototyping
 ├── 04_documents/                  # Optional: For documentation or reports
 ├── .github/workflows/             # GitHub Actions data-update pipelines
@@ -55,17 +58,24 @@ The project follows a clear and professional folder structure for organization a
 
 ## Automated Data Pipeline
 
-The data is automatically updated on the **1st of every month** via a GitHub Actions workflow.
+| Source | Entry point | Schedule |
+| --- | --- | --- |
+| BNetzA charging register (JSON API) | [`etl/bnetza/update_data_official.py`](etl/bnetza/update_data_official.py) | [Daily at 07:20 UTC](.github/workflows/update_data_api.yml) |
+| BNetzA charging register (XLSX fallback) | [`etl/bnetza/update_data.py`](etl/bnetza/update_data.py) | [5th of each month at 06:00 UTC](.github/workflows/update_data.yml) |
+| KBA EV stock | [`etl/kba/update_kba_data.py`](etl/kba/update_kba_data.py) | [5 May at 06:00 UTC](.github/workflows/update_kba_data.yml) |
+| OBELIS charging sessions | [`etl/obelis/process_obelis_ladevorgaenge.py`](etl/obelis/process_obelis_ladevorgaenge.py) | Local run after placing the download in `02_data/01_original_data/` |
 
-The pipeline ([`.github/workflows/update_data.yml`](.github/workflows/update_data.yml)) runs [`scripts/update_data.py`](scripts/update_data.py) and performs the following steps:
+The [AFIR pipeline](etl/afir/README.md) is being prepared for local operation. Its field reports and public deployment templates live alongside the source.
 
-1. Scrapes the [BNetzA download page](https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/DownloadundKontakt.html) to find the current XLSX link
-2. Downloads the latest charging station register (~26 MB)
-3. Transforms the wide format (up to 6 connectors per row) into one row per charging point
-4. Assigns district codes (AGS) via a spatial join with the shapefile
-5. Saves the result as `combined_ladestation_ladepunkt.parquet` and commits it to the repository
+Both BNetzA pipelines assign district codes (AGS) via the VG250 shapefile and
+write `02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` and
+the data date in `01_app/_data_version.py`. KBA writes
+`02_data/03_computed_data/kba_ev_bestand.parquet`.
 
-The workflow can also be triggered manually via **GitHub Actions → Run workflow**.
+The scheduled workflows can also be started in **GitHub Actions → Run workflow**.
+To run a pipeline locally, use `uv run python <entry-point>` from the repository
+root. The [Measure source workflow](.github/workflows/measure_source.yml) profiles
+a source on demand.
 
 ## Where the data lives
 

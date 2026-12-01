@@ -24,12 +24,14 @@ uv run streamlit run 01_app/app.py
   analyses, map_view, info).
 - `01_app/_data_version.py` — `LAST_UPDATED` stamp; imported by the app so a
   data commit forces a Streamlit Cloud redeploy. Overwritten by the CI workflows.
-- `scripts/update_data.py` — downloads BNetzA xlsx, writes the parquet. Shared
+- `etl/bnetza/update_data.py` — downloads BNetzA xlsx, writes the parquet. Shared
   helpers (`add_ags`, `save_output`, paths) are imported by the script below.
-- `scripts/update_data_official.py` — alternative source: BNetzA's official daily
+- `etl/bnetza/update_data_official.py` — alternative source: BNetzA's official daily
   JSON API, same output schema. Run daily by `update_data_api.yml`.
-  Explained in `scripts/update_data_official.md`.
-- `scripts/update_kba_data.py` — updates the KBA EV-stock parquet.
+  Explained in `etl/bnetza/update_data_official.md`.
+- `etl/kba/update_kba_data.py` — updates the KBA EV-stock parquet.
+- `etl/afir/` — Mobilithek pipeline, public templates, synthetic fixtures and field reports. Keep private runtime data outside the checkout.
+- `etl/obelis/process_obelis_ladevorgaenge.py` — aggregates manually downloaded OBELIS sessions.
 - `02_data/03_computed_data/combined_ladestation_ladepunkt.parquet` — main data (~7 MB).
 - `02_data/03_computed_data/kba_ev_bestand.parquet` — KBA EV stock.
 - `02_data/02_meta_data/…/VG250_KRS.shp` — district shapefile for spatial join.
@@ -39,7 +41,7 @@ uv run streamlit run 01_app/app.py
   API, commits the charging parquet + `_data_version.py`.
 - `.github/workflows/update_data.yml` — monthly (5th, 06:00 UTC), XLSX fallback,
   commits the same two files.
-- `.github/workflows/update_kba_data.yml` — yearly (May 1), commits the KBA parquet.
+- `.github/workflows/update_kba_data.yml` — yearly (May 5, 06:00 UTC), commits the KBA parquet.
 - Data is committed **into the repo** (read directly by Streamlit Cloud). See the
   README note for the trade-off and possible bucket/DuckDB future steps.
 

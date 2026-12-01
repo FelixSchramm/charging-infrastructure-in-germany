@@ -30,7 +30,7 @@ jobs:
       # bereitgestellt hat (HTTP 404 -> Exit-Code 1). Das ist gewollt: kein Erfolg,
       # kein Commit — der letzte gute Stand bleibt unangetastet.
       - name: Daten aktualisieren
-        run: uv run python scripts/update_data_official.py
+        run: uv run python etl/bnetza/update_data_official.py
 
       - name: Änderungen committen
         run: |
