@@ -1,0 +1,362 @@
+"""Feed coverage and delta-chain gap detection from the AFIR fetch log.
+
+Outages of the collector, push receiver, or Mobilithek feed must not be counted
+as ``available`` in daily metrics (#79), and breaks in the delta chain must be
+flagged for event reconstruction (#77).
+
+All calendar days are bounded in ``Europe/Berlin`` (yielding 1380, 1440, or
+1500 minutes on DST transition and normal days), while all returned timestamps
+are normalized to UTC.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from etl.afir.collector.config import load_config
+from etl.afir.collector.fetchlog import FETCHLOG_DIR, iter_fetchlog
+
+__all__ = [
+    "ALIVE_COLUMNS",
+    "ALIVE_OUTCOMES",
+    "BERLIN_TZ",
+    "GAP_COLUMNS",
+    "alive_minutes",
+    "day_bounds_utc",
+    "gaps",
+    "load_fetchlog",
+]
+
+logger = logging.getLogger(__name__)
+
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
+
+ALIVE_COLUMNS = ["offer_id", "minute", "alive"]
+GAP_COLUMNS = ["offer_id", "gap_start", "gap_end"]
+
+# Outcomes proving the collector drained or actively processed the feed.
+ALIVE_OUTCOMES = frozenset({"not_modified", "limit"})
+
+
+def day_bounds_utc(day: date | str) -> tuple[datetime, datetime]:
+    """Return the half-open UTC interval ``[start_utc, end_utc)`` for a Berlin day.
+
+    :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :return: ``(start_utc, end_utc)`` in UTC; spans 23, 24, or 25 hours
+    :raises TypeError: if ``day`` is a ``datetime`` or neither ``date`` nor ``str``
+    :raises ValueError: if a string ``day`` is not a valid ISO calendar date
+    """
+    if isinstance(day, str):
+        parsed = date.fromisoformat(day)
+    elif isinstance(day, date) and not isinstance(day, datetime):
+        parsed = day
+    else:
+        raise TypeError(
+            "day must be a datetime.date or ISO YYYY-MM-DD string, "
+            f"got {type(day).__name__}"
+        )
+
+    next_day = parsed + timedelta(days=1)
+    start_local = datetime(parsed.year, parsed.month, parsed.day, tzinfo=BERLIN_TZ)
+    end_local = datetime(next_day.year, next_day.month, next_day.day, tzinfo=BERLIN_TZ)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def load_fetchlog(data_dir: Path | str, day: date | str) -> list[dict[str, Any]]:
+    """Load all fetch log records covering one ``Europe/Berlin`` calendar day.
+
+    Iterates every UTC hourly file ``raw/afir/fetchlog/date=YYYY-MM-DD/HHZ.jsonl``
+    whose hour falls in the Berlin day (23, 24, or 25 files across the UTC date
+    boundary). Missing hourly files are skipped quietly and treated as outages
+    by :func:`alive_minutes` and :func:`gaps`.
+
+    :param data_dir: pipeline data directory containing ``raw/afir/fetchlog``
+    :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :return: list of decoded fetch log records in chronological file/write order
+    """
+    start_utc, end_utc = day_bounds_utc(day)
+    base_dir = Path(data_dir) / FETCHLOG_DIR
+    records: list[dict[str, Any]] = []
+
+    hour = start_utc
+    while hour < end_utc:
+        path = base_dir / f"date={hour:%Y-%m-%d}" / f"{hour:%H}Z.jsonl"
+        if path.is_file():
+            records.extend(iter_fetchlog(path))
+        hour += timedelta(hours=1)
+    return records
+
+
+def _parse_run_at(raw_value: object) -> datetime | None:
+    """Parse a timezone-aware ``run_at`` timestamp into UTC.
+
+    :param raw_value: ISO-8601 string or timezone-aware ``datetime``
+    :return: UTC ``datetime``, or ``None`` with a warning if invalid or naive
+    """
+    if isinstance(raw_value, datetime):
+        parsed = raw_value
+    elif isinstance(raw_value, str) and raw_value.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_value.strip())
+        except ValueError:
+            logger.warning("Skipping fetchlog record with invalid run_at=%r", raw_value)
+            return None
+    else:
+        logger.warning("Skipping fetchlog record with missing run_at=%r", raw_value)
+        return None
+
+    if parsed.tzinfo is None:
+        logger.warning("Skipping fetchlog record with naive run_at=%r", raw_value)
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _collect_day_state(
+    fetchlog: Iterable[Mapping[str, Any]],
+    start_utc: datetime,
+    end_utc: datetime,
+) -> tuple[dict[str, list[bool]], dict[str, list[datetime]]]:
+    """Scan fetch log records once into per-offer alive grids and reset times.
+
+    Static subscriptions (``kind == "stat"``) are polled hourly and have no
+    status stream, so they are ignored here. Push receiver heartbeats
+    (``source == "receiver"``) mark all listed offers alive for that minute
+    when ``alive`` is ``True``.
+
+    :param fetchlog: iterable of fetch log record mappings
+    :param start_utc: inclusive UTC start of the Berlin day
+    :param end_utc: exclusive UTC end of the Berlin day
+    :return: ``(alive_by_offer, resets_by_offer)`` for all dynamic offers seen
+        within ``[start_utc, end_utc)``
+    """
+    n_minutes = int((end_utc - start_utc).total_seconds()) // 60
+    alive_by_offer: defaultdict[str, list[bool]] = defaultdict(
+        lambda: [False] * n_minutes
+    )
+    resets_by_offer: defaultdict[str, list[datetime]] = defaultdict(list)
+
+    for record in fetchlog:
+        if not isinstance(record, Mapping):
+            continue
+        run_utc = _parse_run_at(record.get("run_at"))
+        if run_utc is None or not (start_utc <= run_utc < end_utc):
+            continue
+
+        minute_idx = int((run_utc - start_utc).total_seconds()) // 60
+
+        if record.get("source") == "receiver":
+            packages = record.get("packages")
+            if not isinstance(packages, Mapping):
+                continue
+            is_alive = record.get("alive") is True
+            for raw_offer_id in packages:
+                if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
+                    continue
+                offer_id = raw_offer_id.strip()
+                flags = alive_by_offer[offer_id]
+                if is_alive:
+                    flags[minute_idx] = True
+            continue
+
+        results = record.get("results")
+        if not isinstance(results, list):
+            continue
+        for entry in results:
+            if not isinstance(entry, Mapping):
+                continue
+            # Static feeds are only polled hourly and do not carry status deltas.
+            if entry.get("kind") == "stat":
+                continue
+            raw_offer_id = entry.get("offer_id")
+            if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
+                continue
+            offer_id = raw_offer_id.strip()
+            flags = alive_by_offer[offer_id]
+            if entry.get("final_outcome") in ALIVE_OUTCOMES:
+                flags[minute_idx] = True
+            if entry.get("reset") is True:
+                resets_by_offer[offer_id].append(run_utc)
+
+    return dict(alive_by_offer), dict(resets_by_offer)
+
+
+def alive_minutes(
+    fetchlog: Iterable[Mapping[str, Any]], day: date | str
+) -> pd.DataFrame:
+    """Compute minute-level feed availability per offer for one Berlin day.
+
+    A minute is ``alive = True`` for an offer if at least one collector run in
+    that UTC minute ended with ``final_outcome`` in ``{"not_modified", "limit"}``,
+    or if a push receiver heartbeat with ``alive = True`` listed the offer in
+    that minute. ``empty``, ``unavailable``, ``error``, and minutes without any
+    log record are ``alive = False``.
+
+    :param fetchlog: iterable of fetch log records (e.g. from :func:`load_fetchlog`)
+    :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :return: DataFrame with columns ``offer_id``, ``minute`` (UTC
+        ``datetime64[ns, UTC]``), and ``alive`` (``bool``), sorted by
+        ``offer_id`` and ``minute``
+    """
+    start_utc, end_utc = day_bounds_utc(day)
+    alive_by_offer, _ = _collect_day_state(fetchlog, start_utc, end_utc)
+
+    if not alive_by_offer:
+        return pd.DataFrame(
+            {
+                "offer_id": pd.Series(dtype="object"),
+                "minute": pd.Series(dtype="datetime64[ns, UTC]"),
+                "alive": pd.Series(dtype="bool"),
+            }
+        )
+
+    minutes = pd.date_range(start_utc, end_utc, freq="1min", inclusive="left")
+    n_minutes = len(minutes)
+    offer_ids = sorted(alive_by_offer)
+
+    offers_col: list[str] = []
+    alive_col: list[bool] = []
+    for offer_id in offer_ids:
+        offers_col.extend([offer_id] * n_minutes)
+        alive_col.extend(alive_by_offer[offer_id])
+
+    return pd.DataFrame(
+        {
+            "offer_id": pd.Series(offers_col, dtype="object"),
+            "minute": pd.DatetimeIndex(
+                minutes.tolist() * len(offer_ids),
+                tz="UTC",
+            ),
+            "alive": pd.Series(alive_col, dtype="bool"),
+        }
+    )
+
+
+def _resolve_max_gap_minutes(cursor_max_age_min: int | None) -> int:
+    """Resolve and validate the outage threshold in minutes.
+
+    :param cursor_max_age_min: explicit threshold in minutes, or ``None`` to
+        read ``AFIR_CURSOR_MAX_AGE_MIN`` via :func:`load_config`
+    :return: positive integer threshold in minutes
+    :raises ValueError: if ``cursor_max_age_min`` is not an integer >= 1
+    """
+    if cursor_max_age_min is None:
+        return load_config().cursor_max_age_min
+    if isinstance(cursor_max_age_min, bool) or not isinstance(cursor_max_age_min, int):
+        raise ValueError(
+            "cursor_max_age_min must be a positive integer, "
+            f"got {cursor_max_age_min!r}"
+        )
+    if cursor_max_age_min < 1:
+        raise ValueError(
+            f"cursor_max_age_min must be at least 1, got {cursor_max_age_min}"
+        )
+    return cursor_max_age_min
+
+
+def _merge_intervals(
+    intervals: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Sort and merge overlapping or touching ``[start, end]`` intervals.
+
+    :param intervals: list of ``(start, end)`` UTC datetime tuples
+    :return: sorted list of disjoint intervals
+    """
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[datetime, datetime]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def gaps(
+    fetchlog: Iterable[Mapping[str, Any]],
+    day: date | str,
+    cursor_max_age_min: int | None = None,
+) -> pd.DataFrame:
+    """Detect delta-chain gaps per offer for one ``Europe/Berlin`` calendar day.
+
+    A gap is emitted for:
+
+    - every contiguous outage (consecutive minutes with ``alive = False``)
+      strictly longer than ``AFIR_CURSOR_MAX_AGE_MIN`` (default 60 minutes),
+      as ``[first_outage_minute, last_outage_minute + 1 min]``, and
+    - every collector run with ``reset = True``, as ``[run_at, run_at]``.
+
+    Overlapping or touching intervals for the same offer are merged (for
+    example, a cursor reset logged at the exact recovery minute of a long
+    outage).
+
+    :param fetchlog: iterable of fetch log records (e.g. from :func:`load_fetchlog`)
+    :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :param cursor_max_age_min: optional override for ``AFIR_CURSOR_MAX_AGE_MIN``
+    :return: DataFrame with columns ``offer_id``, ``gap_start`` (UTC), and
+        ``gap_end`` (UTC), sorted by ``offer_id``, ``gap_start``, ``gap_end``
+    :raises ValueError: if ``cursor_max_age_min`` is invalid
+    """
+    max_age_min = _resolve_max_gap_minutes(cursor_max_age_min)
+    start_utc, end_utc = day_bounds_utc(day)
+    alive_by_offer, resets_by_offer = _collect_day_state(fetchlog, start_utc, end_utc)
+
+    offer_col: list[str] = []
+    start_col: list[datetime] = []
+    end_col: list[datetime] = []
+
+    for offer_id in sorted(alive_by_offer):
+        flags = alive_by_offer[offer_id]
+        n_minutes = len(flags)
+        intervals: list[tuple[datetime, datetime]] = []
+
+        idx = 0
+        while idx < n_minutes:
+            if flags[idx]:
+                idx += 1
+                continue
+            run_start = idx
+            while idx < n_minutes and not flags[idx]:
+                idx += 1
+            if idx - run_start > max_age_min:
+                intervals.append(
+                    (
+                        start_utc + timedelta(minutes=run_start),
+                        start_utc + timedelta(minutes=idx),
+                    )
+                )
+
+        for reset_at in resets_by_offer.get(offer_id, ()):
+            intervals.append((reset_at, reset_at))
+
+        for gap_start, gap_end in _merge_intervals(intervals):
+            offer_col.append(offer_id)
+            start_col.append(gap_start)
+            end_col.append(gap_end)
+
+    if not offer_col:
+        return pd.DataFrame(
+            {
+                "offer_id": pd.Series(dtype="object"),
+                "gap_start": pd.Series(dtype="datetime64[ns, UTC]"),
+                "gap_end": pd.Series(dtype="datetime64[ns, UTC]"),
+            }
+        )
+
+    return pd.DataFrame(
+        {
+            "offer_id": pd.Series(offer_col, dtype="object"),
+            "gap_start": pd.DatetimeIndex(start_col, tz="UTC"),
+            "gap_end": pd.DatetimeIndex(end_col, tz="UTC"),
+        }
+    )
