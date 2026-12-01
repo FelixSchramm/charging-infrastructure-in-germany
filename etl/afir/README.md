@@ -367,6 +367,30 @@ Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). 
 - **Neuestes statisches Paket je Angebot:** Unter `raw/afir/stat/offer_id=<offer_id>/` wird die jeweils neueste bereits aufbereitete `date=<UTC>`-Partition mit mindestens einem lesbaren Rohpaket (`*.jsonl.gz` mit gültigem, nicht-leerem Datensatz) nie gelöscht, auch wenn sie älter als `AFIR_RAW_RETENTION_DAYS` ist (Stammdaten ändern sich selten, werden aber für spätere Tagesläufe und Nachholvorgänge gebraucht). Leere oder beschädigte `date=<UTC>`-Verzeichnisse ohne lesbares Paket zählen nicht und verdrängen keinen älteren gültigen Stand.
 - **Probelauf (`--dry-run`):** Protokolliert alle löschbaren Partitionen und ihre Byte-Größe, entfernt aber nichts auf der Platte. Symlinks, fremde Verzeichnisnamen und alles außerhalb von `raw/afir/{dyn,stat,fetchlog}` bleiben unberührt.
 
+## Tagesaufbereitung (`build_day.py`)
+
+Ein Befehl führt die komplette Aufbereitung für einen Berliner Kalendertag oder einen Zeitraum aus — Grundlage für den täglichen Dienst (#88) und manuelle Neuberechnungen:
+
+```bash
+uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--data-dir /data]
+```
+
+| Funktion / Typ | Zweck |
+|---|---|
+| `build_day(day, data_dir)` | verarbeitet genau einen Kalendertag nach `Europe/Berlin` und liefert ein `DaySummary` mit Zählern, mittlerer Abdeckung, Laufzeit und geschriebenen Dateipfaden |
+| `build_range(start_day, until_day, data_dir)` | verarbeitet einen inklusiven Zeitraum aufeinanderfolgender Berliner Tage in chronologischer Reihenfolge |
+| `EVENT_SCHEMA` | Arrow-Schema für `curated/afir_events/` (identisch zu `events.EVENT_COLUMNS`, ZSTD) |
+| `main(argv=None)` | CLI-Einstiegspunkt (`--date`, optional `--until`, optional `--data-dir` als Vorrang vor `AFIR_DATA_DIR`, Standard `/data`; Exit-Code `2` bei ungültigen Argumenten oder ungültiger Konfiguration) |
+
+**Ablauf je Berliner Tag:**
+
+1. **Stammdaten (#75):** Durchsucht `raw/afir/stat/offer_id=<offer_id>/date=<UTC>/<HH>Z.jsonl.gz` rückwärts bis zum exklusiven Tagesende (`end_utc`) und liest je statischem Angebot nur das neueste lesbare JSON-Paket. Korrupte Datensätze werden mit `WARNING` übersprungen; echte Dateisystemfehler (`OSError`) brechen den Lauf ab.
+2. **Abdeckung und Lücken (#78):** Lädt das Abrufprotokoll für die 23, 24 oder 25 UTC-Stunden des Berliner Tages (`load_fetchlog`) und berechnet `alive_minutes` und `gaps`. Dynamische Angebote ohne jeglichen Eintrag im Abrufprotokoll erhalten bei Tageslänge über `AFIR_CURSOR_MAX_AGE_MIN` eine ganztägige Lücke, damit mitgeführter Zustand bis zum nächsten Snapshot ungültig (`valid = False`) wird.
+3. **Carry-in:** Liest `state/afir_state/date=<Vortag>/state.parquet`, sofern vorhanden. Fehlt die Datei (erster Tag), läuft der Tag ohne Carry-in; Zustände bis zum ersten Snapshot bleiben `unknown`.
+4. **Angebotsweise Verarbeitung (speicherschonend):** Sammelt alle dynamischen Angebote aus Rohdaten des Tages, Carry-in und Abrufprotokoll und verarbeitet sie einzeln. Die dynamischen Stundendateien der UTC-Tage `d - 1` und `d` innerhalb von `[start_utc, end_utc)` werden über `iter_raw` (#70) und `parse_dynamic` (#74) als Strom in Eingangsreihenfolge gelesen (mit `received_at` bei Push-Paketen, sonst `fetched_at`). `build_events` (#77) erzeugt Events und Endstand; die Events jedes Angebots werden direkt als Row-Group in eine Staging-Parquet-Datei geschrieben und anschließend verworfen, sodass nie die Rohdaten oder Events aller Angebote gleichzeitig im Arbeitsspeicher liegen. Danach berechnen `state_minutes` (#79/#80), `daily_prices` (#81) und `merge_daily` (#82) die Tageszeilen des Angebots.
+5. **Atomare Ausgabe und Fortschrittsmarke:** Schreibt der Reihe nach `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet` (über `.staging/` und `os.replace`), `curated/afir_daily/date=YYYY-MM-DD/daily.parquet` (`write_daily`) und `state/afir_state/date=YYYY-MM-DD/state.parquet` (`write_state`). Erst wenn alle drei Dateien erfolgreich geschrieben sind, wird `state/last_built_day` atomar auf `YYYY-MM-DD` fortgeschrieben — jedoch nur lückenlos (`Vortag + 1 Tag` bzw. beim ersten Lauf): Das Nachbauen eines älteren Tages lässt eine neuere Marke stehen, und das Überspringen ungebauter Tage warnt und verschiebt `last_built_day` nicht, damit die Aufbewahrung (#83) keine ungebauten Rohdaten löscht. Zweimaliges Ausführen für denselben Tag ersetzt alle drei Ausgabedateien vollständig und ändert das Ergebnis nicht.
+6. **Zusammenfassung:** Loggt am Ende jedes Tages `INFO` mit Anzahl EVSE, Paketen (Snapshots/Deltas), Events, mittlerer Abdeckung und Laufzeit.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
