@@ -1,10 +1,11 @@
-"""Daily AFIR table and end state as Parquet on hal (#82).
+"""Daily AFIR tables and end state as Parquet on hal (#82, #85).
 
 The last step of the daily aggregation: join the minutes from
 :mod:`etl.afir.daily` (#79, #80) and the prices from :mod:`etl.afir.prices`
-(#81) into the ``afir_daily`` row of each charging point, and write it and the
-end state of :func:`etl.afir.events.build_events` (#77) into the private data
-directory. A re-run replaces the day's partition.
+(#81) into the ``afir_daily`` row of each charging point, and write it, the
+end state of :func:`etl.afir.events.build_events` (#77), and the daily static
+master-data snapshot ``afir_sites`` (#85) into the private data directory. A
+re-run replaces the day's partition.
 """
 
 from __future__ import annotations
@@ -29,15 +30,18 @@ from etl.afir.coverage import BERLIN_TZ, day_bounds_utc
 
 __all__ = [
     "DAILY_SCHEMA",
+    "SITES_SCHEMA",
     "STATE_SCHEMA",
     "merge_daily",
     "write_daily",
+    "write_sites",
     "write_state",
 ]
 
 _KEY = ["offer_id", "evse_id"]
 _DAILY_FILE = "daily.parquet"
 _STATE_FILE = "state.parquet"
+_SITES_FILE = "sites.parquet"
 _STAGING_DIR = ".staging"
 _CLEANUP_LOCK = ".cleanup.lock"
 _RUN_PREFIX = "write-"
@@ -110,6 +114,28 @@ STATE_SCHEMA = pa.schema(
         pa.field("currency", pa.string()),
         pa.field("valid", pa.bool_(), nullable=False),
         pa.field("energy_rate_idg", pa.string()),
+    ]
+)
+
+# Mirrors ``parse_static.POINT_COLUMNS`` (#75); all columns except ``offer_id``
+# stay nullable so incomplete upstream master-data records are never dropped.
+SITES_SCHEMA = pa.schema(
+    [
+        pa.field("offer_id", pa.string(), nullable=False),
+        pa.field("table_idg", pa.string()),
+        pa.field("site_idg", pa.string()),
+        pa.field("station_idg", pa.string()),
+        pa.field("refill_point_idg", pa.string()),
+        pa.field("refill_point_version", pa.string()),
+        pa.field("evse_id", pa.string()),
+        pa.field("station_id_bnetza", pa.string()),
+        pa.field("operator_id", pa.string()),
+        pa.field("latitude", pa.float64()),
+        pa.field("longitude", pa.float64()),
+        pa.field("postcode", pa.string()),
+        pa.field("max_power_kw", pa.float64()),
+        pa.field("connector_types", pa.string()),
+        pa.field("last_updated", pa.timestamp("ns", tz="UTC")),
     ]
 )
 
@@ -385,3 +411,31 @@ def write_state(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Pat
     base = Path(base_path)
     partition = base / "state" / "afir_state" / f"date={partition_day.isoformat()}"
     return _replace_partition(table, base, partition, _STATE_FILE)
+
+
+def write_sites(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Path:
+    """Write the daily static master-data snapshot ``afir_sites``.
+
+    The file is
+    ``<base_path>/curated/afir_sites/snapshot_date=YYYY-MM-DD/sites.parquet``
+    (ZSTD, columns and types as in :data:`SITES_SCHEMA`). A second call for the
+    same day replaces the partition atomically.
+
+    :param df: static charging-point rows combining all static offers for the
+        day; an empty table is written as an empty partition
+    :param base_path: private data directory (``AFIR_DATA_DIR``)
+    :param day: snapshot calendar date in ``Europe/Berlin`` (``date`` or ISO
+        string)
+    :return: path of the written file
+    :raises KeyError: if a column of :data:`SITES_SCHEMA` is missing
+    :raises OSError: if the file cannot be written
+    """
+    partition_day = _as_date(day)
+    table = pa.Table.from_pandas(
+        df[SITES_SCHEMA.names], schema=SITES_SCHEMA, preserve_index=False
+    )
+    base = Path(base_path)
+    partition = (
+        base / "curated" / "afir_sites" / f"snapshot_date={partition_day.isoformat()}"
+    )
+    return _replace_partition(table, base, partition, _SITES_FILE)

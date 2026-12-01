@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import shutil
 import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -22,7 +23,8 @@ from etl.afir.collector.fetchlog import FetchLogResult, append_fetchlog
 from etl.afir.collector.raw import append_raw
 from etl.afir.coverage import day_bounds_utc
 from etl.afir.events import EVENT_COLUMNS
-from etl.afir.output import DAILY_SCHEMA, STATE_SCHEMA
+from etl.afir.output import DAILY_SCHEMA, SITES_SCHEMA, STATE_SCHEMA
+from etl.afir.parser.parse_static import POINT_COLUMNS
 from etl.afir.retention import read_last_built_day
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -260,12 +262,24 @@ def test_end_to_end_two_consecutive_days_with_carry_in_and_idempotency(
     assert s1.state_path == (
         tmp_path / "state" / "afir_state" / "date=2026-11-30" / "state.parquet"
     )
+    assert s1.sites_path == (
+        tmp_path
+        / "curated"
+        / "afir_sites"
+        / "snapshot_date=2026-11-30"
+        / "sites.parquet"
+    )
 
     assert pq.read_schema(s1.events_path).equals(EVENT_SCHEMA)
     assert pq.read_schema(s1.daily_path).equals(DAILY_SCHEMA)
     assert pq.read_schema(s1.state_path).equals(STATE_SCHEMA)
+    assert pq.read_schema(s1.sites_path).equals(SITES_SCHEMA)
     events_meta = pq.ParquetFile(s1.events_path).metadata
     assert events_meta.row_group(0).column(0).compression == "ZSTD"
+    sites1 = pd.read_parquet(s1.sites_path)
+    assert list(sites1.columns) == POINT_COLUMNS
+    assert len(sites1) == 4
+    assert set(sites1["evse_id"].dropna()) == {EVSE_1, EVSE_2, EVSE_4}
 
     daily1 = pd.read_parquet(s1.daily_path).set_index("evse_id")
     # Point 1: available 23:10-23:40:08, charging 23:40:08-24:00 (1 session)
@@ -300,6 +314,14 @@ def test_end_to_end_two_consecutive_days_with_carry_in_and_idempotency(
         / "month=12"
         / "events_2026-12-01.parquet"
     )
+    assert s2.sites_path == (
+        tmp_path
+        / "curated"
+        / "afir_sites"
+        / "snapshot_date=2026-12-01"
+        / "sites.parquet"
+    )
+    pd.testing.assert_frame_equal(pd.read_parquet(s2.sites_path), sites1)
     assert read_last_built_day(tmp_path) == DAY2
 
     daily2 = pd.read_parquet(s2.daily_path).set_index("evse_id")
@@ -335,14 +357,17 @@ def test_end_to_end_two_consecutive_days_with_carry_in_and_idempotency(
     before_events = pd.read_parquet(s2.events_path)
     before_daily = pd.read_parquet(s2.daily_path)
     before_state = pd.read_parquet(s2.state_path)
+    before_sites = pd.read_parquet(s2.sites_path)
 
     s2_rerun = build_day(DAY2, tmp_path)
     assert s2_rerun.events_count == s2.events_count
     assert list(s2.events_path.parent.iterdir()) == [s2.events_path]
     assert list(s2.daily_path.parent.iterdir()) == [s2.daily_path]
     assert list(s2.state_path.parent.iterdir()) == [s2.state_path]
+    assert list(s2.sites_path.parent.iterdir()) == [s2.sites_path]
     pd.testing.assert_frame_equal(pd.read_parquet(s2.events_path), before_events)
     pd.testing.assert_frame_equal(pd.read_parquet(s2.daily_path), before_daily)
+    pd.testing.assert_frame_equal(pd.read_parquet(s2.sites_path), before_sites)
     after_state = pd.read_parquet(s2.state_path)
     pd.testing.assert_frame_equal(after_state, before_state)
     assert after_state.attrs == before_state.attrs
@@ -631,6 +656,8 @@ def test_corrupt_dynamic_record_is_skipped_and_empty_day_writes_valid_files(
     assert pq.ParquetFile(summary.events_path).read().num_rows == 0
     assert pq.ParquetFile(summary.daily_path).read().num_rows == 0
     assert pq.ParquetFile(summary.state_path).read().num_rows == 0
+    assert pq.ParquetFile(summary.sites_path).read().num_rows == 0
+    assert pq.read_schema(summary.sites_path).equals(SITES_SCHEMA)
     assert read_last_built_day(tmp_path) == DAY1
 
 
@@ -879,6 +906,13 @@ def test_raw_read_oserror_aborts_day_build(
     assert not (
         tmp_path / "state" / "afir_state" / "date=2026-12-01" / "state.parquet"
     ).exists()
+    assert not (
+        tmp_path
+        / "curated"
+        / "afir_sites"
+        / "snapshot_date=2026-12-01"
+        / "sites.parquet"
+    ).exists()
     assert read_last_built_day(tmp_path) == DAY1
 
 
@@ -903,3 +937,249 @@ def test_corrupt_gzip_body_is_skipped_with_warning(
     assert summary.packages_total == 0
     assert summary.events_count == 0
     assert read_last_built_day(tmp_path) == DAY1
+
+
+def test_sites_snapshot_merges_offers_updates_and_carries_forward_for_events(
+    tmp_path: Path,
+):
+    """Multi-offer snapshot updates fresh offers and carries forward quiet ones.
+
+    Also verifies that a carried-forward snapshot (after raw files are gone)
+    still serves as the ``refill_point_idg -> evse_id`` lookup table for #77.
+    """
+    enbw_doc = json.loads(
+        (FIXTURES / "stat_enbw_like.json").read_text(encoding="utf-8")
+    )
+    tesla_bytes = (FIXTURES / "stat_tesla_like.json").read_bytes()
+
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-enbw", "stat", "100"),
+        json.dumps(enbw_doc).encode("utf-8"),
+        datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-tesla", "stat", "101"),
+        tesla_bytes,
+        datetime(2026, 11, 30, 9, 0, 0, tzinfo=timezone.utc),
+    )
+
+    s1 = build_day(DAY1, tmp_path)
+    sites1 = pd.read_parquet(s1.sites_path)
+    assert list(sites1.columns) == POINT_COLUMNS
+    assert set(sites1["offer_id"]) == {"stat-enbw", "stat-tesla"}
+    enbw1 = sites1[sites1["offer_id"] == "stat-enbw"]
+    tesla1 = sites1[sites1["offer_id"] == "stat-tesla"]
+    assert enbw1["station_id_bnetza"].notna().all()
+    assert enbw1["postcode"].eq("70173").all()
+    assert tesla1["evse_id"].notna().all()
+    assert tesla1["station_id_bnetza"].isna().all()
+
+    # Day 2: remove stat-tesla raw files completely so it must come from the
+    # Day 1 snapshot; update stat-enbw with a new package at 23:10 UTC on
+    # 2026-11-30 (= 00:10 CET on 2026-12-01, belonging to Day 2).
+    shutil.rmtree(tmp_path / "raw" / "afir" / "stat" / "offer_id=stat-tesla")
+    enbw_v2 = json.loads(
+        json.dumps(enbw_doc).replace('"postcode": "70173"', '"postcode": "70174"')
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-enbw", "stat", "100"),
+        json.dumps(enbw_v2).encode("utf-8"),
+        datetime(2026, 11, 30, 23, 10, 0, tzinfo=timezone.utc),
+    )
+
+    # Dynamic snapshot for Tesla arrives on Day 2 with no raw stat-tesla on disk.
+    _write_raw_bytes(
+        tmp_path,
+        _sub("dyn-tesla", "dyn", "201"),
+        (FIXTURES / "dyn_tesla_like.json").read_bytes(),
+        datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY2, ["dyn-tesla"])
+
+    s2 = build_day(DAY2, tmp_path)
+    sites2 = pd.read_parquet(s2.sites_path)
+    assert set(sites2["offer_id"]) == {"stat-enbw", "stat-tesla"}
+    enbw2 = sites2[sites2["offer_id"] == "stat-enbw"].reset_index(drop=True)
+    tesla2 = sites2[sites2["offer_id"] == "stat-tesla"].reset_index(drop=True)
+    assert enbw2["postcode"].eq("70174").all()
+    pd.testing.assert_frame_equal(tesla2, tesla1.reset_index(drop=True))
+
+    # Carried-forward snapshot resolved Tesla's refill_point_idg -> evse_id in #77.
+    daily2 = pd.read_parquet(s2.daily_path)
+    assert set(daily2["evse_id"]) == set(tesla1["evse_id"].dropna())
+
+
+def test_sites_snapshot_respects_day_end_backfill_and_sparse_history(tmp_path: Path):
+    """Latest package before day end wins; backfills ignore future snapshots."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    base_text = (FIXTURES / "stat_small.json").read_text(encoding="utf-8")
+
+    def with_postcode(postcode: str) -> bytes:
+        """Clone ``stat_small.json`` with a custom Berlin station postcode."""
+        return base_text.replace(
+            '"postcode": "10115"', f'"postcode": "{postcode}"'
+        ).encode("utf-8")
+
+    # Day 1 morning (10115), Day 1 afternoon (10117), Day 2 at 23:10 UTC (10119)
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10115"),
+        datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10117"),
+        datetime(2026, 11, 30, 15, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10119"),
+        datetime(2026, 11, 30, 23, 10, 0, tzinfo=timezone.utc),
+    )
+
+    s1 = build_day(DAY1, tmp_path)
+    s2 = build_day(DAY2, tmp_path)
+    assert (
+        pd.read_parquet(s1.sites_path)
+        .loc[lambda d: d["evse_id"] == EVSE_1, "postcode"]
+        .item()
+        == "10117"
+    )
+    assert (
+        pd.read_parquet(s2.sites_path)
+        .loc[lambda d: d["evse_id"] == EVSE_1, "postcode"]
+        .item()
+        == "10119"
+    )
+
+    # Backfilling Day 1 after Day 2 exists must not pull in Day 2's snapshot.
+    s1_backfill = build_day(DAY1, tmp_path)
+    assert (
+        pd.read_parquet(s1_backfill.sites_path)
+        .loc[lambda d: d["evse_id"] == EVSE_1, "postcode"]
+        .item()
+        == "10117"
+    )
+
+    # Remove raw and Day 2's file (leaving an empty Day 2 dir + junk dir) -> Day 3
+    # still finds Day 1's snapshot strictly before Day 3.
+    shutil.rmtree(tmp_path / "raw" / "afir" / "stat")
+    s2.sites_path.unlink()
+    (tmp_path / "curated" / "afir_sites" / "not-a-partition").mkdir()
+    (tmp_path / "curated" / "afir_sites" / "snapshot_date=2026-02-30").mkdir()
+
+    s3 = build_day(DAY3, tmp_path)
+    assert (
+        pd.read_parquet(s3.sites_path)
+        .loc[lambda d: d["evse_id"] == EVSE_1, "postcode"]
+        .item()
+        == "10117"
+    )
+
+
+def test_sites_snapshot_carry_forward_beats_older_raw_on_quiet_day(tmp_path: Path):
+    """When today has no static package, the previous snapshot wins over stale raw."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    base_text = (FIXTURES / "stat_small.json").read_text(encoding="utf-8")
+
+    def with_postcode(postcode: str) -> bytes:
+        """Clone ``stat_small.json`` with a custom Berlin station postcode."""
+        return base_text.replace(
+            '"postcode": "10115"', f'"postcode": "{postcode}"'
+        ).encode("utf-8")
+
+    # Day 0 raw (old) and Day 1 raw (current)
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10000"),
+        datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    day1_raw = _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10117"),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    build_day(DAY1, tmp_path)
+    # Remove Day 1 raw while leaving Day 0 raw on disk; Day 2 has no new raw.
+    day1_raw.unlink()
+
+    s2 = build_day(DAY2, tmp_path)
+    assert (
+        pd.read_parquet(s2.sites_path)
+        .loc[lambda d: d["evse_id"] == EVSE_1, "postcode"]
+        .item()
+        == "10117"
+    )
+
+
+def test_sites_snapshot_applies_static_update_after_skipped_day(tmp_path: Path):
+    """A static update on a skipped day must beat an older carried snapshot."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    base_text = (FIXTURES / "stat_small.json").read_text(encoding="utf-8")
+
+    def with_postcode(postcode: str) -> bytes:
+        """Clone ``stat_small.json`` with a custom Berlin station postcode."""
+        return base_text.replace(
+            '"postcode": "10115"', f'"postcode": "{postcode}"'
+        ).encode("utf-8")
+
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10115"),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-tesla", "stat", "101"),
+        (FIXTURES / "stat_tesla_like.json").read_bytes(),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    s1 = build_day(DAY1, tmp_path)
+    tesla1 = (
+        pd.read_parquet(s1.sites_path)
+        .loc[lambda d: d["offer_id"] == "stat-tesla"]
+        .reset_index(drop=True)
+    )
+
+    # Day 2 gets a newer raw package for STAT_OFFER, while DAY2 itself is never built,
+    # and stat-tesla's raw files are removed before building DAY3.
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10117"),
+        datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    shutil.rmtree(tmp_path / "raw" / "afir" / "stat" / "offer_id=stat-tesla")
+
+    s3 = build_day(DAY3, tmp_path)
+    sites3 = pd.read_parquet(s3.sites_path)
+    assert sites3.loc[lambda d: d["evse_id"] == EVSE_1, "postcode"].item() == "10117"
+    tesla3 = sites3.loc[lambda d: d["offer_id"] == "stat-tesla"].reset_index(drop=True)
+    pd.testing.assert_frame_equal(tesla3, tesla1)
+
+
+def test_last_built_day_not_updated_when_write_sites_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failed ``afir_sites`` write must leave ``state/last_built_day`` untouched."""
+    _seed_two_day_fixtures(tmp_path)
+
+    def fail_write_sites(*args, **kwargs):
+        """Simulate a disk failure when writing the static snapshot."""
+        raise OSError("disk full")
+
+    monkeypatch.setattr(build_day_mod, "write_sites", fail_write_sites)
+    with pytest.raises(OSError, match="disk full"):
+        build_day(DAY1, tmp_path)
+
+    assert read_last_built_day(tmp_path) is None

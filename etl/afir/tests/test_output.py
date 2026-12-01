@@ -16,13 +16,20 @@ from etl.afir.daily import DAILY_COLUMNS, state_minutes
 from etl.afir.events import STATE_COLUMNS, build_events
 from etl.afir.output import (
     DAILY_SCHEMA,
+    SITES_SCHEMA,
     STATE_SCHEMA,
     merge_daily,
     write_daily,
+    write_sites,
     write_state,
 )
 from etl.afir.parser.parse_dynamic import parse_dynamic
-from etl.afir.parser.parse_static import load_payload, parse_static
+from etl.afir.parser.parse_static import (
+    POINT_COLUMNS,
+    _empty_points_df,
+    load_payload,
+    parse_static,
+)
 from etl.afir.prices import DAILY_PRICE_COLUMNS, daily_prices
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -82,9 +89,10 @@ def _partition(base: Path, dataset: str, day: str = "2026-11-30") -> Path:
 
 
 def test_schemas_follow_the_modules_that_build_the_tables():
-    """A column added to the daily or state tables must be added to the schemas."""
+    """A column added to the daily, state, or sites tables must be in the schemas."""
     assert DAILY_SCHEMA.names == ["date", *DAILY_COLUMNS, *DAILY_PRICE_COLUMNS[2:]]
     assert STATE_SCHEMA.names == STATE_COLUMNS
+    assert SITES_SCHEMA.names == POINT_COLUMNS
 
 
 def test_merge_joins_minutes_and_prices_of_the_same_points(pipeline, merged):
@@ -537,7 +545,47 @@ def test_write_state_rejects_a_missing_key(tmp_path, pipeline):
         write_state(pipeline["carry_out"].drop(columns="valid"), tmp_path, DAY)
 
 
-@pytest.mark.parametrize("writer", ["daily", "state"])
+def test_write_sites_round_trips_and_replaces_partition(tmp_path, pipeline):
+    """``write_sites`` preserves all #75 columns and atomically replaces reruns."""
+    sites = pipeline["sites"]
+
+    path = write_sites(sites, tmp_path, DAY)
+
+    assert path == (
+        tmp_path
+        / "curated"
+        / "afir_sites"
+        / "snapshot_date=2026-11-30"
+        / "sites.parquet"
+    )
+    assert pq.read_schema(path).equals(SITES_SCHEMA)
+    assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == "ZSTD"
+    back = pd.read_parquet(path)
+    pd.testing.assert_frame_equal(back, sites)
+
+    replaced = write_sites(sites.iloc[:1], tmp_path, DAY)
+    assert replaced == path
+    assert [p.name for p in path.parent.iterdir()] == ["sites.parquet"]
+    assert len(pd.read_parquet(path)) == 1
+
+
+def test_write_sites_empty_and_validation(tmp_path, pipeline):
+    """Empty snapshots write cleanly; missing offer_id or columns are rejected."""
+    empty_path = write_sites(_empty_points_df(), tmp_path, DAY)
+    table = pq.ParquetFile(empty_path).read()
+    assert table.num_rows == 0
+    assert table.schema.equals(SITES_SCHEMA)
+
+    broken = pipeline["sites"].copy()
+    broken["offer_id"] = broken["offer_id"].astype(object)
+    broken.loc[0, "offer_id"] = None
+    with pytest.raises(ValueError, match="non-nullable"):
+        write_sites(broken, tmp_path, DAY)
+    with pytest.raises(KeyError):
+        write_sites(pipeline["sites"].drop(columns="evse_id"), tmp_path, DAY)
+
+
+@pytest.mark.parametrize("writer", ["daily", "state", "sites"])
 @pytest.mark.parametrize(
     ("day", "error"),
     [
@@ -554,7 +602,9 @@ def test_writers_reject_a_day_that_is_no_calendar_date(
     with pytest.raises(error):
         if writer == "daily":
             write_daily(merged, tmp_path, day)
-        else:
+        elif writer == "state":
             write_state(pipeline["carry_out"], tmp_path, day)
+        else:
+            write_sites(pipeline["sites"], tmp_path, day)
 
     assert list(tmp_path.iterdir()) == []
