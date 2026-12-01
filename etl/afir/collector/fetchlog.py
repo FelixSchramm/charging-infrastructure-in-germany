@@ -10,14 +10,13 @@ without any line (Pi switched off) counts as an outage in the processing.
 from __future__ import annotations
 
 import json
-import logging
 import os
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+from etl.afir.collector.raw import _parse_line
 
 FETCHLOG_DIR = Path("raw") / "afir" / "fetchlog"
 
@@ -121,11 +120,6 @@ def iter_fetchlog(path: Path) -> Iterator[dict]:
     """
     with path.open("rb") as handle:
         for line in handle:
-            try:
-                record = json.loads(line)
-            except ValueError:  # JSONDecodeError and UnicodeDecodeError
-                record = None
-            if isinstance(record, dict):
+            record = _parse_line(line, path)
+            if record is not None:
                 yield record
-            else:
-                logger.warning("Skipped a truncated or invalid line in %s", path)
