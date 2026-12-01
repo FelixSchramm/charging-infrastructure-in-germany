@@ -523,17 +523,40 @@ def test_delta_before_first_snapshot_is_applied_but_invalid(master_data, sequenc
     }
 
 
-def test_raw_status_change_within_same_class_only_updates_carry(master_data, sequence):
-    """A different raw status within a class leaves the event stream unchanged."""
+def test_raw_status_change_within_same_class_is_an_event(master_data, sequence):
+    """``charging`` -> ``reserved`` keeps the class but is an event (#80)."""
     rows, info = sequence[1]
     raw_only = (
         rows.iloc[:1].assign(raw_status="reserved"),
         dict(info, payload_hash=None),
     )
+    before, _ = build_events(sequence[:2], *master_data, None)
     events, carry = build_events([*sequence[:2], raw_only], *master_data, None)
 
-    assert "reserved" not in events["raw_status"].tolist()
+    added = events.iloc[len(before) :]
+    assert added["raw_status"].tolist() == ["reserved"]
+    assert added["status_class"].tolist() == ["occupied"]
     assert carry.set_index("refill_point_idg").loc[POINT_1, "raw_status"] == "reserved"
+
+    again = (raw_only[0], dict(info, payload_hash=None))
+    repeated, _ = build_events([*sequence[:2], raw_only, again], *master_data, None)
+    assert len(repeated) == len(events)
+
+
+def test_raw_status_change_with_a_new_price_keeps_the_observation_time(
+    master_data, sequence
+):
+    """``charging`` -> ``reserved`` plus a price is a status change, not price-only."""
+    _, carry = build_events(sequence[:1], *master_data, None)
+    rows, info = sequence[4]
+    events, _ = build_events(
+        [(rows.assign(raw_status="reserved"), info)], *master_data, carry
+    )
+
+    assert events["raw_status"].tolist() == ["reserved"]
+    assert events["price_kwh"].tolist() == [0.62]
+    assert info["publication_time"] != rows["observed_at"].iloc[0]
+    assert events["ts"].iloc[0] == rows["observed_at"].iloc[0]
 
 
 def test_unmatched_points_are_retained_and_counted_once(master_data, sequence, caplog):
