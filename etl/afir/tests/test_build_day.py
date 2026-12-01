@@ -768,3 +768,138 @@ def test_cli_module_invocation_smoke(tmp_path: Path):
     assert (
         tmp_path / "curated" / "afir_daily" / "date=2026-12-01" / "daily.parquet"
     ).is_file()
+
+
+def test_last_built_day_does_not_jump_across_unbuilt_days(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Skipping earlier days must not advance ``state/last_built_day``."""
+    _seed_two_day_fixtures(tmp_path)
+
+    build_day(DAY1, tmp_path)
+    assert read_last_built_day(tmp_path) == DAY1
+
+    with caplog.at_level(logging.WARNING, logger="etl.afir.build_day"):
+        build_day(DAY3, tmp_path)
+
+    assert read_last_built_day(tmp_path) == DAY1
+    assert any("across unbuilt day(s)" in r.getMessage() for r in caplog.records)
+
+    build_day(DAY2, tmp_path)
+    assert read_last_built_day(tmp_path) == DAY2
+
+    build_day(DAY3, tmp_path)
+    assert read_last_built_day(tmp_path) == DAY3
+
+
+def test_missing_fetchlog_invalidates_carried_state(tmp_path: Path):
+    """A carried offer with no fetchlog entries for a full day gets invalidated."""
+    _seed_two_day_fixtures(tmp_path)
+    build_day(DAY1, tmp_path)
+
+    # Remove all DAY2 fetchlog files so DYN_OFFER has zero fetchlog records on DAY2.
+    for path in (tmp_path / "raw" / "afir" / "fetchlog" / "date=2026-11-30").glob(
+        "23Z.jsonl"
+    ):
+        path.unlink()
+    day2_log_dir = tmp_path / "raw" / "afir" / "fetchlog" / "date=2026-12-01"
+    for path in day2_log_dir.glob("*.jsonl"):
+        if path.name != "23Z.jsonl":
+            path.unlink()
+
+    s2 = build_day(DAY2, tmp_path)
+    events2 = pd.read_parquet(s2.events_path)
+    gap_rows = events2[events2["source"] == "gap"]
+    assert not gap_rows.empty
+    assert (gap_rows["ts"] == pd.Timestamp(day_bounds_utc(DAY2)[0])).all()
+
+    daily2 = pd.read_parquet(s2.daily_path)
+    assert (daily2["unknown_min"] == 1440).all()
+
+    state2 = pd.read_parquet(s2.state_path)
+    assert not state2["valid"].any()
+
+    # A delta on DAY3 (with alive fetchlog) must not revalidate without a snapshot.
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+    delta_day3 = _make_snapshot_payload(
+        pub_time="2026-12-02T08:00:00+01:00",
+        point_status={
+            "a3000000-0000-4000-8000-000000000001": (
+                "available",
+                "2026-12-02T08:00:00+01:00",
+            )
+        },
+        protocol="deltaPull",
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        delta_day3,
+        datetime(2026, 12, 2, 7, 0, 1, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY3, [DYN_OFFER])
+
+    s3 = build_day(DAY3, tmp_path)
+    daily3 = pd.read_parquet(s3.daily_path)
+    assert (daily3["unknown_min"] == 1440).all()
+    state3 = pd.read_parquet(s3.state_path)
+    assert not state3["valid"].any()
+
+
+def test_raw_read_oserror_aborts_day_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Real disk-read OSErrors on raw files must abort the build."""
+    _seed_two_day_fixtures(tmp_path)
+    build_day(DAY1, tmp_path)
+
+    real_iter_raw = build_day_mod.iter_raw
+
+    def fail_on_dyn_read(path: Path):
+        """Raise OSError when reading the DAY2 dynamic raw file."""
+        if "dyn" in path.parts and "23Z.jsonl.gz" in path.name:
+            raise OSError("disk read error")
+        return real_iter_raw(path)
+
+    monkeypatch.setattr(build_day_mod, "iter_raw", fail_on_dyn_read)
+    with pytest.raises(OSError, match="disk read error"):
+        build_day(DAY2, tmp_path)
+
+    assert not (
+        tmp_path
+        / "curated"
+        / "afir_events"
+        / "year=2026"
+        / "month=12"
+        / "events_2026-12-01.parquet"
+    ).exists()
+    assert not (
+        tmp_path / "curated" / "afir_daily" / "date=2026-12-01" / "daily.parquet"
+    ).exists()
+    assert not (
+        tmp_path / "state" / "afir_state" / "date=2026-12-01" / "state.parquet"
+    ).exists()
+    assert read_last_built_day(tmp_path) == DAY1
+
+
+def test_corrupt_gzip_body_is_skipped_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Corrupt gzipped bodies (as preserved by push receiver) skip with a warning."""
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        b"\x1f\x8b\x08\x00truncated",
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="etl.afir.build_day"):
+        summary = build_day(DAY1, tmp_path)
+
+    assert any(
+        "Skipping unreadable raw payload" in r.getMessage() for r in caplog.records
+    )
+    assert summary.packages_total == 0
+    assert summary.events_count == 0
+    assert read_last_built_day(tmp_path) == DAY1

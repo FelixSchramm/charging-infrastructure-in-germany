@@ -34,6 +34,7 @@ import os
 import re
 import tempfile
 import time
+import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -44,7 +45,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError
+from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError, load_config
 from etl.afir.collector.raw import RAW_DIR, iter_raw
 from etl.afir.coverage import (
     BERLIN_TZ,
@@ -215,7 +216,7 @@ def _decode_raw_payload(record: Mapping[str, Any], path: Path) -> dict[str, Any]
     try:
         raw_bytes = body.encode("utf-8", errors="surrogateescape")
         return load_payload(raw_bytes)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, EOFError, zlib.error) as exc:
         logger.warning("Skipping unreadable raw payload in %s (%s)", path, exc)
         return None
 
@@ -267,17 +268,13 @@ def _find_latest_static_payload(
             if hour_start >= end_utc:
                 continue
             latest_payload: dict[str, Any] | None = None
-            try:
-                for record in iter_raw(path):
-                    arrived_at = _record_timestamp(record, path)
-                    if arrived_at is None or arrived_at >= end_ts:
-                        continue
-                    payload = _decode_raw_payload(record, path)
-                    if payload is not None:
-                        latest_payload = payload
-            except OSError as exc:
-                logger.warning("Cannot read static raw file %s (%s)", path, exc)
-                continue
+            for record in iter_raw(path):
+                arrived_at = _record_timestamp(record, path)
+                if arrived_at is None or arrived_at >= end_ts:
+                    continue
+                payload = _decode_raw_payload(record, path)
+                if payload is not None:
+                    latest_payload = payload
             if latest_payload is not None:
                 return latest_payload
     return None
@@ -364,25 +361,21 @@ def _iter_dynamic_packages(
     end_ts = pd.Timestamp(end_utc)
 
     for path in paths:
-        try:
-            records = iter_raw(path)
-            for record in records:
-                arrived_at = _record_timestamp(record, path)
-                if arrived_at is None or not (start_ts <= arrived_at < end_ts):
-                    continue
-                payload = _decode_raw_payload(record, path)
-                if payload is None:
-                    continue
-                status_df, package_info = parse_dynamic(payload, offer_id, arrived_at)
-                stats.total += 1
-                kind = package_info.get("exchange_kind")
-                if kind == "snapshot":
-                    stats.snapshots += 1
-                elif kind == "delta":
-                    stats.deltas += 1
-                yield status_df, package_info
-        except OSError as exc:
-            logger.warning("Cannot read dynamic raw file %s (%s)", path, exc)
+        for record in iter_raw(path):
+            arrived_at = _record_timestamp(record, path)
+            if arrived_at is None or not (start_ts <= arrived_at < end_ts):
+                continue
+            payload = _decode_raw_payload(record, path)
+            if payload is None:
+                continue
+            status_df, package_info = parse_dynamic(payload, offer_id, arrived_at)
+            stats.total += 1
+            kind = package_info.get("exchange_kind")
+            if kind == "snapshot":
+                stats.snapshots += 1
+            elif kind == "delta":
+                stats.deltas += 1
+            yield status_df, package_info
 
 
 def _load_carry_in(data_dir: Path, day: date) -> pd.DataFrame | None:
@@ -506,17 +499,27 @@ def _events_file_path(data_dir: Path, day: date) -> Path:
 
 
 def _write_last_built_day(data_dir: Path, day: date) -> None:
-    """Atomically advance ``state/last_built_day`` without moving backwards.
+    """Atomically advance ``state/last_built_day`` across contiguous built days.
 
-    Recomputing an older day leaves a newer watermark intact; otherwise the
-    file is replaced atomically with ``YYYY-MM-DD`` followed by a newline.
+    Recomputing an already-built day leaves a newer watermark intact. Jumping
+    past unbuilt days logs a warning and leaves ``state/last_built_day``
+    unchanged so raw retention cannot delete unbuilt days.
 
     :param data_dir: pipeline data directory
     :param day: newly completed ``Europe/Berlin`` calendar day
     """
     existing = read_last_built_day(data_dir)
-    if existing is not None and existing >= day:
-        return
+    if existing is not None:
+        if day <= existing:
+            return
+        if day > existing + timedelta(days=1):
+            logger.warning(
+                "Not advancing %s from %s to %s across unbuilt day(s)",
+                LAST_BUILT_DAY_FILE,
+                existing.isoformat(),
+                day.isoformat(),
+            )
+            return
 
     target = data_dir / LAST_BUILT_DAY_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -567,15 +570,18 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     # Sanity-check Berlin date consistency via day_bounds_utc.
     assert start_utc.astimezone(BERLIN_TZ).date() == partition_day
 
+    max_age_min = load_config().cursor_max_age_min
     sites_df, rates_df = _load_static_master_data(base_dir, end_utc)
     fetchlog = load_fetchlog(base_dir, partition_day)
     alive_df = alive_minutes(fetchlog, partition_day)
-    gaps_df = gaps(fetchlog, partition_day)
+    gaps_df = gaps(fetchlog, partition_day, cursor_max_age_min=max_age_min)
     carry_in = _load_carry_in(base_dir, partition_day)
 
     offers = _discover_dynamic_offers(
         base_dir, start_utc, end_utc, carry_in, alive_df, gaps_df
     )
+    day_minutes = int((end_utc - start_utc).total_seconds()) // 60
+    fetchlog_offers = set(alive_df["offer_id"]) if not alive_df.empty else set()
 
     stats = _PackageStats()
     events_count = 0
@@ -595,7 +601,16 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
             for offer_id, hour_files in offers.items():
                 offer_carry_in = _slice_carry_in(carry_in, offer_id)
                 offer_alive = alive_df.loc[alive_df["offer_id"] == offer_id]
-                offer_gaps = gaps_df.loc[gaps_df["offer_id"] == offer_id]
+                if offer_id not in fetchlog_offers and day_minutes > max_age_min:
+                    offer_gaps = pd.DataFrame(
+                        {
+                            "offer_id": pd.Series([offer_id], dtype="object"),
+                            "gap_start": pd.DatetimeIndex([start_utc], tz="UTC"),
+                            "gap_end": pd.DatetimeIndex([end_utc], tz="UTC"),
+                        }
+                    )
+                else:
+                    offer_gaps = gaps_df.loc[gaps_df["offer_id"] == offer_id]
 
                 packages = _iter_dynamic_packages(
                     hour_files, offer_id, start_utc, end_utc, stats
