@@ -1,0 +1,431 @@
+{
+  "payload": {
+    "modelBaseVersionG": "3",
+    "profileNameG": "Afir Energy Infrastructure",
+    "profileVersionG": "01-00-00",
+    "aegiEnergyInfrastructureTablePublication": {
+      "lang": "de",
+      "publicationTime": "2026-11-30T01:04:53+01:00",
+      "publicationCreator": {
+        "country": "DE",
+        "nationalIdentifier": "DE-NAP-FiktivE"
+      },
+      "headerInformation": {
+        "confidentiality": {
+          "value": "noRestriction"
+        },
+        "informationStatus": {
+          "value": "test"
+        }
+      },
+      "energyInfrastructureTable": [
+        {
+          "idG": "c00000000-0000-4000-8000-000000000001",
+          "versionG": "1",
+          "tableName": "Synthetische Tabelle E",
+          "energyInfrastructureSite": [
+            {
+              "idG": "c10000000-0000-4000-8000-000000000001",
+              "versionG": "1",
+              "lastUpdated": "2026-11-30T01:04:53+01:00",
+              "informationWebsite": [
+                {
+                  "urlLinkAddress": "https://netz-e.example/standort"
+                }
+              ],
+              "operatingHours": {
+                "afacOpenAllHours": {}
+              },
+              "locationReference": {
+                "locAreaLocation": {
+                  "coordinatesForDisplay": {
+                    "latitude": 48.77845,
+                    "longitude": 9.18001
+                  },
+                  "locLocationExtensionG": {
+                    "FacilityLocation": {
+                      "address": {
+                        "postcode": "70173",
+                        "city": {
+                          "values": [
+                            {
+                              "lang": "de",
+                              "value": "Stuttgart"
+                            }
+                          ]
+                        },
+                        "countryCode": "DE",
+                        "addressLine": [
+                          {
+                            "order": 0,
+                            "type": {
+                              "value": "street"
+                            },
+                            "text": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Beispielring 3"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      },
+                      "timeZone": "Europe/Berlin"
+                    }
+                  }
+                }
+              },
+              "operator": {
+                "afacAnOrganisation": {
+                  "name": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Netz E GmbH"
+                      }
+                    ]
+                  },
+                  "legalName": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Netz E GmbH"
+                      }
+                    ]
+                  },
+                  "externalIdentifier": [
+                    {
+                      "identifier": "SYE",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorIdBNetzA"
+                      }
+                    },
+                    {
+                      "identifier": "SXE",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorId"
+                      }
+                    }
+                  ]
+                }
+              },
+              "energyInfrastructureStation": [
+                {
+                  "idG": "c20000000-0000-4000-8000-000000000001",
+                  "versionG": "1",
+                  "lastUpdated": "2026-11-30T01:04:53+01:00",
+                  "externalIdentifier": [
+                    {
+                      "identifier": "9900123",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorIdBNetzA"
+                      }
+                    }
+                  ],
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "70173",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Stuttgart"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE",
+                            "addressLine": [
+                              {
+                                "order": 0,
+                                "type": {
+                                  "value": "street"
+                                },
+                                "text": {
+                                  "values": [
+                                    {
+                                      "lang": "de",
+                                      "value": "Beispielring 3"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          "timeZone": "Europe/Berlin"
+                        }
+                      },
+                      "coordinatesForDisplay": {
+                        "latitude": 48.77845,
+                        "longitude": 9.18001
+                      }
+                    }
+                  },
+                  "operator": {
+                    "afacAnOrganisation": {
+                      "name": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Netz E GmbH"
+                          }
+                        ]
+                      },
+                      "legalName": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Netz E GmbH"
+                          }
+                        ]
+                      },
+                      "externalIdentifier": [
+                        {
+                          "identifier": "SYE",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorIdBNetzA"
+                          }
+                        },
+                        {
+                          "identifier": "SXE",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorId"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "numberOfRefillPoints": 2,
+                  "totalMaximumPower": 322000,
+                  "serviceType": [
+                    {
+                      "serviceType": {
+                        "value": "unattended"
+                      }
+                    }
+                  ],
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "DE*SYE*E915110*1",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T01:04:53+01:00",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 2,
+                        "availableChargingPower": [
+                          50000,
+                          300000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 300000
+                          },
+                          {
+                            "connectorType": {
+                              "value": "chademo"
+                            },
+                            "maxPowerAtSocket": 50000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "isGreenEnergy": true,
+                            "energyRate": [
+                              {
+                                "idG": "adHoc",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T01:04:53+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.66386555,
+                                    "taxIncluded": false,
+                                    "taxRate": 19
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerMinute"
+                                    },
+                                    "value": 0.20168067,
+                                    "taxIncluded": false,
+                                    "taxRate": 19,
+                                    "timeBasedApplicability": {
+                                      "fromMinute": 30,
+                                      "toMinute": 0
+                                    }
+                                  }
+                                ],
+                                "payment": {
+                                  "paymentMeans": [
+                                    {
+                                      "value": "nfc"
+                                    },
+                                    {
+                                      "value": "website"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          {
+                            "isGreenEnergy": true,
+                            "energyRate": [
+                              {
+                                "idG": "adHoc",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T01:04:53+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.66386555,
+                                    "taxIncluded": false,
+                                    "taxRate": 19
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerMinute"
+                                    },
+                                    "value": 0.20168067,
+                                    "taxIncluded": false,
+                                    "taxRate": 19,
+                                    "timeBasedApplicability": {
+                                      "fromMinute": 30,
+                                      "toMinute": 0
+                                    }
+                                  }
+                                ],
+                                "payment": {
+                                  "paymentMeans": [
+                                    {
+                                      "value": "nfc"
+                                    },
+                                    {
+                                      "value": "website"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "DE*SYE*E915110*2",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T01:04:53+01:00",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "ac"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          22000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2"
+                            },
+                            "maxPowerAtSocket": 22000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "isGreenEnergy": true,
+                            "energyRate": [
+                              {
+                                "idG": "adHoc",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T01:04:53+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.58823529,
+                                    "taxIncluded": false,
+                                    "taxRate": 19
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerMinute"
+                                    },
+                                    "value": 0.100840336,
+                                    "taxIncluded": false,
+                                    "taxRate": 19,
+                                    "timeBasedApplicability": {
+                                      "fromMinute": 120,
+                                      "toMinute": 0
+                                    }
+                                  }
+                                ],
+                                "payment": {
+                                  "paymentMeans": [
+                                    {
+                                      "value": "nfc"
+                                    },
+                                    {
+                                      "value": "website"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
