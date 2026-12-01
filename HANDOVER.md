@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 84
-current_pr: null
+current_pr: 122
 integration_branch: agents/afir
 issues: [64, 65, 66, 67, 68, 69, 70, 71, 72, 96, 73, 75, 74, 76, 78, 77, 79, 80, 81, 82, 83, 84, 85, 86, 87, 94, 88, 89, 90]
 ---
@@ -37,11 +37,11 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- None (PR #121 for #83 merged; ready to start #84).
+- #84 feat(afir): CLI `build_day` for a single Berlin day or date range (`etl/afir/build_day.py`, `etl/afir/tests/test_build_day.py`, `etl/afir/README.md`) — PR #122 open on `issue-84-afir-build-day` targeting `agents/afir`.
 
 ## Next step
 
-- `WORKER` starts #84 on a new branch from `agents/afir` and opens a PR against `agents/afir`.
+- `REVIEWER` reviews PR #122 for #84, verifies tests/lint, merges into `agents/afir`, closes #84, and hands off to #85.
 
 ## Open questions / decisions taken
 
@@ -71,6 +71,7 @@ Updated after every completed Worker and Reviewer session.
 - #82 joins the common point set from `state_minutes` and `daily_prices` one-to-one on `(offer_id, evse_id)`. Each Berlin day has one `daily.parquet` under `curated/afir_daily/date=YYYY-MM-DD/` and one `state.parquet` under `state/afir_state/date=YYYY-MM-DD/`. The daily file stores `date` as Arrow `date32`; directory reads with `pd.read_parquet(..., partitioning=None)` use the stored column. The state round trip preserves `valid`, the active tariff and `attrs["afir_events"]`. Staging lives in `<base_path>/.staging/` (same filesystem as `curated/` and `state/`, outside both datasets), uses `flock` per staging run plus `.cleanup.lock` to sweep crashed runs safely without disturbing active writers, and publishes partitions atomically via `os.rename` or Linux `renameat2(..., RENAME_EXCHANGE)` (moving any replaced partition directory into staging for cleanup).
 
 - #83: `etl/afir/retention.py` (stdlib-only, no pandas import) implements `cleanup_raw`, `berlin_days_for_utc_day`, `read_last_built_day`, `resolve_retention_days`, `RetentionResult`, and CLI `python -m etl.afir.retention [--dry-run] [--data-dir <path>]`; `collector/config.py` adds `AFIR_MIN_FREE_GB` (default `10.0`, positive finite float, also in `.env.example` and `docker-compose.yml`, while `AFIR_RAW_RETENTION_DAYS=14` is in `retention.py` and `.env.example`); `collector/main.py` integrates the disk space guard via `shutil.disk_usage`. Decisions taken: (1) Age cutoff is strictly older (`utc_day < today_utc - timedelta(days=retention_days)`), matching `state.py`/`coverage.py`. (2) Because `Europe/Berlin` is always UTC+1/UTC+2, every UTC day `U` touches Berlin days `U` and `U + 1`, so `U` is deleted only when `last_built_day >= U + 1`. `state/last_built_day` is read as strict `YYYY-MM-DD` and fails closed (`None`, nothing deleted) if missing, empty, non-UTF-8/unreadable, or malformed (#84 should write `YYYY-MM-DD`). (3) For each `raw/afir/stat/offer_id=*/`, the newest `date=<UTC>/` partition with at least one readable `.jsonl.gz` raw record (non-empty `body` via `iter_raw`) whose Berlin days are already built (`last_berlin <= last_built_day`) is protected from deletion — keeping both the newest valid static package per offer and master data needed by `build_day` catch-up runs when an unbuilt newer static day exists, while still allowing empty or zero-byte/corrupt `date=` dirs to be pruned (reviewer fix `b786e19`). (4) Disk threshold uses binary GiB (`1024**3` bytes/GiB, conservative vs SI GB) and checks both at cycle start (1 warning per cycle, zero HTTP calls, `cursor.json` untouched even if stale, `fetchlog` still written with `final_outcome="error"`) and inside `drain_subscription` (before `load_cursor` and before every `append_raw` to catch mid-drain drops without advancing the cursor). If `_disk_usage_target` or `shutil.disk_usage` raises `OSError`, the guard logs a warning and pauses raw writes. (5) `test_collector_main.py` adds an `autouse` fixture mocking 50 GiB free space because `/tmp` on `hal` is a 4 GiB tmpfs (3.8 GiB free) and pytest `tmp_path` lives under `/tmp`.
+- #84: `etl/afir/build_day.py` implements `build_day`, `build_range`, `DaySummary`, `EVENT_SCHEMA`, `build_parser`, and CLI `python -m etl.afir.build_day --date YYYY-MM-DD [--until YYYY-MM-DD] [--data-dir /data]`. Decisions taken: (1) **Per-day event files inside `year=YYYY/month=MM/`:** writes `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet` (ZSTD, `EVENT_SCHEMA`, staged under `.staging/` and published atomically via `os.replace` + dir `fsync`). This keeps memory bounded (streaming one offer's events as a row group via `pq.ParquetWriter` without loading a whole month on an 8 GB Pi), keeps Hive partitioning strictly on `year`/`month` (no `=` in filename), and guarantees idempotency on re-runs even for late-arriving cross-midnight/cross-month deltas like `05_delta.json`. (2) **Static master data loading:** scans each `raw/afir/stat/offer_id=*/` in reverse UTC date/hour order up to `end_utc` and parses only the newest readable JSON payload per static offer, skipping corrupt/non-JSON records with a warning; combines all static offers into `(sites, rates)` because static and dynamic offers have distinct `offer_id`s (`by_id`/`by_table` matching in `events.py`). (3) **Per-offer dynamic streaming:** discovers dynamic offers from `[start_utc, end_utc)` raw files, previous day `carry_in` (rows and `attrs["afir_events"]` metadata), and `fetchlog` (`alive`/`gaps`), slices `carry_in`/`alive`/`gaps` per offer, streams hourly raw files via `iter_raw` + `parse_dynamic` (preferring `received_at` nanoseconds for push, fallback `fetched_at`), and merges `daily`, `carry_out`, and `attrs["afir_events"]` across offers in sorted order. (4) **Monotonic `state/last_built_day`:** updated atomically (temp file + `fsync` + `os.replace`) only after `afir_events`, `afir_daily`, and `afir_state` all succeed, and never moved backwards when manually recomputing an earlier day. (5) Verified locally on `issue-84-afir-build-day` (`1b8ca2f`, PR #122): `uv run black --check`, `uv run ruff check .`, and `uv run pytest` (467 passed, 10 new in `test_build_day.py`).
 
 ## Known pitfalls
 
