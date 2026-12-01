@@ -20,12 +20,12 @@
       },
       "energyInfrastructureTable": [
         {
-          "idG": "b00000000-0000-4000-8000-000000000001",
+          "idG": "b0000000-0000-4000-8000-000000000001",
           "versionG": "1",
           "tableName": "Synthetische Tabelle T",
           "energyInfrastructureSite": [
             {
-              "idG": "b10000000-0000-4000-8000-000000000001",
+              "idG": "b1000000-0000-4000-8000-000000000001",
               "versionG": "1",
               "lastUpdated": "2026-11-30T08:00:00Z",
               "informationWebsite": [
@@ -108,7 +108,7 @@
               },
               "energyInfrastructureStation": [
                 {
-                  "idG": "b20000000-0000-4000-8000-000000000001",
+                  "idG": "b2000000-0000-4000-8000-000000000001",
                   "versionG": "1",
                   "lastUpdated": "2026-11-30T08:00:00Z",
                   "operatingHours": {
@@ -197,7 +197,7 @@
                     {
                       "energyRate": [
                         {
-                          "idG": "b40000000-0000-4000-8000-000000000001",
+                          "idG": "b4000000-0000-4000-8000-000000000001",
                           "ratePolicy": {
                             "value": "adHoc"
                           },

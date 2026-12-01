@@ -8,6 +8,7 @@ README promises.
 import gzip
 import json
 import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,11 +22,20 @@ GZ_FILES = sorted(FIXTURES.rglob("*.json.gz"))
 
 
 def load(rel):
+    """Load and parse a JSON fixture file.
+
+    :param rel: path relative to the fixtures directory
+    :return: parsed JSON object
+    """
     return json.loads((FIXTURES / rel).read_text(encoding="utf-8"))
 
 
 def static_points(doc):
-    """Yield (site, station, charge point) of a static publication."""
+    """Yield ``(site, station, charge_point)`` of a static publication.
+
+    :param doc: parsed static DATEX II publication
+    :return: iterator of ``(site, station, point)`` dicts
+    """
     publication = doc["payload"]["aegiEnergyInfrastructureTablePublication"]
     for site in publication["energyInfrastructureTable"][0]["energyInfrastructureSite"]:
         for station in site["energyInfrastructureStation"]:
@@ -34,7 +44,11 @@ def static_points(doc):
 
 
 def status_entries(doc):
-    """Yield the status object of every charge point in a dynamic package."""
+    """Yield the status object of every charge point in a dynamic package.
+
+    :param doc: parsed dynamic DATEX II message container
+    :return: iterator of charge point status dicts
+    """
     payload = doc["messageContainer"]["payload"][0]
     publication = payload["aegiEnergyInfrastructureStatusPublication"]
     for site in publication["energyInfrastructureSiteStatus"]:
@@ -45,16 +59,31 @@ def status_entries(doc):
 
 
 def protocol(doc):
+    """Return ``codedExchangeProtocol`` from a dynamic package.
+
+    :param doc: parsed dynamic DATEX II message container
+    :return: exchange protocol string
+    """
     context = doc["messageContainer"]["exchangeInformation"]["exchangeContext"]
     return context["codedExchangeProtocol"]["value"]
 
 
 def publication_time(doc):
+    """Return ``publicationTime`` from a dynamic package.
+
+    :param doc: parsed dynamic DATEX II message container
+    :return: ISO-8601 timestamp string
+    """
     payload = doc["messageContainer"]["payload"][0]
     return payload["aegiEnergyInfrastructureStatusPublication"]["publicationTime"]
 
 
 def station_id_types(station):
+    """Map external identifier types to identifier values for a station.
+
+    :param station: station dict from a static publication
+    :return: dict mapping ``extendedValueG`` to ``identifier``
+    """
     return {
         e["typeOfIdentifier"]["extendedValueG"]: e["identifier"]
         for e in station.get("externalIdentifier", [])
@@ -63,16 +92,30 @@ def station_id_types(station):
 
 @pytest.mark.parametrize("path", JSON_FILES, ids=lambda p: p.name)
 def test_json_files_are_valid(path):
+    """Verify every JSON fixture parses to a non-empty structure.
+
+    :param path: path to a JSON fixture file
+    :return: None
+    """
     assert json.loads(path.read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("path", GZ_FILES, ids=lambda p: p.name)
 def test_gzip_variant_equals_plain_file(path):
+    """Verify each gzip fixture decompresses identically to its plain JSON file.
+
+    :param path: path to a ``.json.gz`` fixture file
+    :return: None
+    """
     plain = path.with_suffix("")
     assert gzip.decompress(path.read_bytes()) == plain.read_bytes()
 
 
 def test_readme_describes_every_fixture_file():
+    """Verify ``fixtures/README.md`` documents every JSON and gzip fixture file.
+
+    :return: None
+    """
     readme = (FIXTURES / "README.md").read_text(encoding="utf-8")
     for path in JSON_FILES + GZ_FILES:
         rel = path.relative_to(FIXTURES).as_posix()
@@ -80,12 +123,17 @@ def test_readme_describes_every_fixture_file():
 
 
 def test_stat_small_has_planned_gaps():
+    """Verify ``stat_small.json`` counts, tariffs, and intentional gaps.
+
+    :return: None
+    """
     points = list(static_points(load("stat_small.json")))
     assert len(points) == 4
     assert len({site["idG"] for site, _, _ in points}) == 2
     assert len({station["idG"] for _, station, _ in points}) == 3
     no_evse = [p for _, _, p in points if "externalIdentifier" not in p]
     assert len(no_evse) == 1
+    assert uuid.UUID(no_evse[0]["idG"])
     stations = {s["idG"]: s for _, s, _ in points}.values()
     no_coords = [
         s
@@ -101,6 +149,10 @@ def test_stat_small_has_planned_gaps():
 
 
 def test_dyn_snapshot_covers_all_static_points():
+    """Verify ``dyn_snapshot.json`` covers all static points and price updates.
+
+    :return: None
+    """
     static_ids = [p["idG"] for _, _, p in static_points(load("stat_small.json"))]
     snapshot = load("dyn_snapshot.json")
     entries = list(status_entries(snapshot))
@@ -122,6 +174,10 @@ def test_dyn_snapshot_covers_all_static_points():
 
 
 def test_dyn_sequence_scenarios():
+    """Verify all promised scenarios across ``dyn_sequence/`` snapshot and deltas.
+
+    :return: None
+    """
     names = sorted(p.name for p in (FIXTURES / "dyn_sequence").glob("*.json"))
     assert names[0] == "00_snapshot.json"
     assert len(names) == 6
@@ -185,6 +241,10 @@ def test_dyn_sequence_scenarios():
 
 
 def test_tesla_like_variant():
+    """Verify Tesla-like static and dynamic deviation fixtures.
+
+    :return: None
+    """
     doc = load("stat_tesla_like.json")
     points = list(static_points(doc))
     assert doc["payload"]["modelBaseVersionG"] == "3.6"
@@ -206,6 +266,10 @@ def test_tesla_like_variant():
 
 
 def test_enbw_like_variant():
+    """Verify EnBW-like static and dynamic deviation fixtures.
+
+    :return: None
+    """
     doc = load("stat_enbw_like.json")
     points = list(static_points(doc))
     station = points[0][1]
