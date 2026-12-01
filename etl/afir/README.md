@@ -4,10 +4,11 @@ Die geplante Pipeline verbindet statische Angaben je Ladepunkt mit zeitlich geor
 
 | Bereich | Inhalt |
 |---|---|
-| `collector/` | Empfang von Snapshots und Deltas |
+| `collector/` | Pull-Abruf von Snapshots und Deltas |
+| `receiver/` | HTTP-Push-Empfänger für dynamische Pakete (#96) |
 | `parser/` | Einlesen statischer und dynamischer DATEX-II-Pakete |
 | `etl/afir/` | Tagesaggregation und Veröffentlichung der zusammengefassten Dashboard-Dateien |
-| `deploy/` | Öffentliche Betriebsvorlagen für den Collector und den Tagesdienst |
+| `deploy/` | Öffentliche Betriebsvorlagen für Collector, Empfänger und Tagesdienst |
 | `tests/fixtures/` | Synthetische Beispiele für Offline-Tests |
 | `docs/` | Feldkataloge und technische Messergebnisse |
 
@@ -124,10 +125,11 @@ Die Rohdaten sind die Quelle für jede spätere Neuberechnung, deshalb wird jede
 
 | Feld | Inhalt |
 |---|---|
-| `fetched_at` | Abrufzeit, UTC, auf Millisekunden (`2026-12-01T08:15:30.250+00:00`) |
+| `fetched_at` | Abruf- bzw. Eingangszeit, UTC, auf Millisekunden (`2026-12-01T08:15:30.250+00:00`) |
 | `subscription_id` | Abo-ID als Text |
-| `last_modified`, `etag`, `content_type` | Antwort-Header, `null` wenn die API ihn nicht sendet |
+| `last_modified`, `etag`, `content_type` | Antwort- bzw. Anfrage-Header, `null` wenn nicht gesendet |
 | `body` | unveränderter Paketinhalt als Text (JSON oder XML) |
+| `source`, `received_at`, `seq` | nur bei Push (#96): `"push"`, Eingangszeit in UTC mit Nanosekunden (`...123456789+00:00`) und laufende Nummer je Prozess |
 
 | Funktion | Zweck |
 |---|---|
@@ -178,13 +180,40 @@ Datum und Stunde sind der Beginn des Durchgangs (`run_at`) in **UTC**. Die Datei
 |---|---|
 | `FetchLogResult(offer_id, subscription_id, kind, final_outcome, packages=0, reset=False, http_status=None, last_modified=None, bytes=0, error=None)` | ein Eintrag von `results`; ein unbekanntes `final_outcome` löst `ValueError` aus |
 | `append_fetchlog(data_dir, run_at, results)` | hängt die Zeile eines Durchgangs an die Stundendatei an und liefert deren Pfad. `run_at` muss eine Zeitzone haben (sonst `ValueError`) |
-| `iter_fetchlog(path)` | liefert die Zeilen einer Stundendatei als Dictionaries (`run_at`, `results`) in Schreibreihenfolge |
+| `append_receiver_heartbeat(data_dir, run_at, packages)` | schreibt den minütlichen Herzschlag des Push-Empfängers (`source: "receiver"`, `alive: true`, `packages: {<offer_id>: <n>}`) in dieselbe Stundendatei |
+| `iter_fetchlog(path)` | liefert die Zeilen einer Stundendatei als Dictionaries (Collector-Durchgänge und Empfänger-Herzschläge) in Schreibreihenfolge |
 
 Die Zeile wird mit einem einzigen `write` angehängt, danach folgen `flush` und `os.fsync`. Schreibfehler (`OSError`) werden nicht verschluckt. Nach einem Stromausfall kann die letzte Zeile abgeschnitten sein: `iter_fetchlog` überspringt sie und jede Zeile, die kein JSON-Objekt ist, mit einer Warnung und liest danach weiter (anders als bei den gzip-Rohdaten hängt eine kaputte Zeile die folgenden nicht mit ab). Ohne Zeilenende wird der erste Durchgang nach dem Neustart an die abgeschnittene Zeile angehängt und geht mit ihr verloren; erst die Zeilen danach sind wieder lesbar. Beide Durchgänge zählen in der Aufbereitung als Ausfall, das ist die vorsichtige Lesart (der Stromausfall war ohnehin einer).
+
+## Push-Empfänger (`receiver/app.py`)
+
+Der Push-Empfänger ist der Standardweg für dynamische Abos mit vielen Deltas (z. B. Tesla mit ~1,8 Paketen/s); der Pull-Collector bleibt für statische Abos und als Ausweichweg. Einstiegspunkt: `python -m etl.afir.receiver.app` (Optionen `--data-dir`, `--host`, `--port`).
+
+**Technikwahl (`http.server.ThreadingHTTPServer` statt `starlette`/`uvicorn`):** Der Dienst läuft hinter dem Cloudflare-Tunnel (#95) ausschließlich im internen Docker-Netz und bedient nur zwei Endpunkte (`POST /push/...` und `GET /health`). TLS, HTTP/2 und Schutz an der Außenkante übernimmt Cloudflare. `ThreadingHTTPServer` aus der Python-Standardbibliothek vermeidet zusätzliche Laufzeitabhängigkeiten im Container-Image, verarbeitet parallele Push-Anfragen in Threads, begrenzt Körpergrößen und Socket-Timeouts direkt und beendet sich auf `SIGTERM`/`SIGINT` sauber.
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `AFIR_PUSH_TOKEN` | *(Pflicht)* | geheimer Pfad-Token (z. B. `openssl rand -hex 24`); fehlt er, beendet sich der Start mit Exit-Code `2` |
+| `AFIR_DATA_DIR` | `/data` | Rohdaten und Abrufprotokolle (`--data-dir` hat Vorrang) |
+| `AFIR_SUBSCRIPTIONS_FILE` | `/secrets/subscriptions.json` | persönliche Abo-Liste aus #67 |
+| `AFIR_RECEIVER_HOST` / `AFIR_RECEIVER_PORT` | `0.0.0.0` / `8080` | Bind-Adresse und Port im internen Docker-Netz |
+
+**Endpunkte und Ablauf:**
+
+- **`GET /health`:** antwortet mit HTTP `200` und `{"status":"ok"}` für den Tunnel und den Docker-Healthcheck.
+- **`POST /push/<AFIR_PUSH_TOKEN>`** oder **`POST /push/<AFIR_PUSH_TOKEN>/<subscription_id>`:**
+  - **Zugriffsschutz:** Da hinter dem Tunnel kein Client-Zertifikat der Mobilithek geprüft werden kann, schützt der geheime Token (zeitkonstanter Vergleich via `hmac.compare_digest`). Falscher oder fehlender Token liefert sofort `404`, **ohne den Request-Body zu lesen**. Weder Token noch `subscription_id` erscheinen je in Python-Logs; das Standard-Zugriffslog von `http.server` ist abgeschaltet.
+  - **Größenlimit und Timeout:** Standardmäßig höchstens `50 MB` (`DEFAULT_MAX_BODY_BYTES`, sowohl roh als auch nach gzip-Entpackung gegen Zip-Bomben; Überschreitung → `413`), Socket-Timeout `30 s` (`408`), Unterstützung für `Content-Length` und `Transfer-Encoding: chunked`.
+  - **Inhalt:** Gzip-komprimierte Bodies (`Content-Encoding: gzip` oder gzip-Magic-Bytes `1f 8b`) werden entpackt. Bei `Content-Type` `text/xml`/`application/xml` wird XML geprüft und als Text gespeichert; sonst wird JSON geprüft. Kaputtes JSON, kaputtes XML oder defektes gzip erzeugen eine Warnung im Log, werden aber **trotzdem unverändert gespeichert und quittiert** (Rohdaten sind die Wahrheit).
+  - **Angebotszuordnung:** 1. `<subscription_id>` aus dem Pfad (empfohlen, eindeutig), 2. eindeutiger Treffer über `tableReference` (`idG`/`id`) auf `offer_id`, 3. eindeutiger Treffer über `publicationCreator.nationalIdentifier` auf `offer_id` oder `operator`, 4. Fallback `offer_id=unknown` (kein Paket wird verworfen).
+  - **Speichern vor Quittung:** Schreibt über `append_raw` (#70) mit `source="push"`, `received_at` (UTC mit Nanosekunden) und laufender Nummer `seq` je Prozess. Eine Sperre je `offer_id` verhindert, dass parallele Push-Anfragen derselben Stunde gzip-Member in derselben Datei verschachteln. Die Aufbereitung (#77) sortiert je Angebot nach `publicationTime` und bei Gleichstand nach Eingang (`received_at`/`seq`). Schlägt das Schreiben fehl (z. B. Platte voll), loggt der Dienst laut (`ERROR`, Hinweis dass die Mobilithek nicht wiederholt) und antwortet mit `500`.
+  - **Quittung:** Nach erfolgreichem Schreiben antwortet der Empfänger mit HTTP `200`, `Content-Type: text/xml`, `Content-Encoding: gzip` und einer gültigen DATEX-II-v3-`putSnapshotDataOutput`-XML (`returnStatus = ack`, `codedExchangeProtocol` aus dem empfangenen Paket mit Fallback `snapshotPush`, aktueller `messageGenerationTimestamp` in UTC).
+- **Herzschlag:** Ein Hintergrund-Thread schreibt beim Start und danach jede volle Minute eine Zeile in `<Datenverzeichnis>/raw/afir/fetchlog/date=<YYYY-MM-DD>/<HH>Z.jsonl` mit `source: "receiver"`, `alive: true` und `packages` (Anzahl empfangener Pakete je Angebot seit dem letzten Herzschlag; alle konfigurierten `push`-Abos stehen auch bei `0` Paketen darin). Minuten ohne Herzschlag gelten in #78 als Ausfall.
 
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
 - `deploy/Dockerfile.dockerignore`: begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus.
-- `deploy/docker-compose.yml`: definiert den Dienst `afir-collector` mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, `restart: unless-stopped`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` folgt in #88.
-- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN` und `AFIR_R2_*`).
+- `deploy/docker-compose.yml`: definiert `afir-collector` (`restart: unless-stopped`) und `afir-receiver` (`restart: always`, nur im internen Netz auf Port `8080`, Healthcheck auf `/health`), beide mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` folgt in #88.
+- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`).
+- `deploy/RUNBOOK.md`: Betriebsanleitung für `hal` (Abschnitt zum Push-Empfänger vorhanden; Collector- und Tagesdienst-Abschnitte folgen in #73 und #88).
