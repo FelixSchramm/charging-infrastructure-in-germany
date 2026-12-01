@@ -128,6 +128,39 @@ The manifest file in Git solves three problems with one artefact:
 - Streamlit's ~1 GB RAM remains the ceiling. If interactive analysis of the charging sessions
   becomes a core feature, the app hosting must move — the storage architecture does not.
 
+## Deviation: AFIR on the Raspberry Pi
+
+*Added 2026-12-01 (epic #60, issue #64).*
+
+The AFIR data from the Mobilithek (DATEX II v3, static and dynamic offers) does **not** follow
+the "ingest inside GitHub Actions" constraint above. Fetching, storage and processing run on
+the Raspberry Pi 5 "hal" as Docker Compose services:
+
+- a Python **collector** pulls all new packages per subscription continuously (loop until HTTP
+  304) and stores them unchanged under `raw/` on hal;
+- a second **daily service** computes the daily values with Python/DuckDB and uploads only the
+  small serving files to R2 (prefix `afir/`). There is no GitHub Actions job for AFIR.
+
+**Reasons**
+
+- *Continuous fetch.* Each pull returns exactly one package and expired packages cannot be
+  fetched again; a scheduled job would lose deltas. High-traffic offers need push, i.e. an
+  endpoint that is always reachable.
+- *State across days.* Deltas only contain changed charging points, so every day starts from
+  the end state of the previous day. That state has to persist between runs.
+- *Certificate stays local.* The Mobilithek uses a machine certificate (mTLS); it stays on hal
+  and is never stored as a GitHub secret.
+
+**Consequences**
+
+- R2 only receives the serving files (`afir/afir_kreis_day.parquet`,
+  `afir/afir_operator_day.parquet`); `raw/` and `curated/` for AFIR are not on R2.
+- `curated/` (and `state/`) live on hal and need their own backup; `raw/` is kept only for a
+  limited retention period.
+- hal becomes a running component: outages create gaps that show up as `unknown` minutes and
+  lower coverage, see the state model in [data-model.md](../data-model.md).
+- Separate R2 credentials (`AFIR_R2_*`) on hal, independent of the `R2_*` workflow secrets.
+
 ## Deliberately not decided here
 
 - Whether raw data is retained long-term. See open question OQ-2: if the source archive is
