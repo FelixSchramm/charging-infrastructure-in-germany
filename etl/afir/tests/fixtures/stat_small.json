@@ -1,0 +1,749 @@
+{
+  "payload": {
+    "modelBaseVersionG": "3",
+    "profileNameG": "AFIR Energy Infrastructure",
+    "profileVersionG": "01-00-00",
+    "aegiEnergyInfrastructureTablePublication": {
+      "lang": "de",
+      "publicationTime": "2026-11-30T06:00:00+01:00",
+      "publicationCreator": {
+        "country": "DE",
+        "nationalIdentifier": "DE-NAP-Fiktiv"
+      },
+      "headerInformation": {
+        "confidentiality": {
+          "value": "noRestriction"
+        },
+        "informationStatus": {
+          "value": "test"
+        }
+      },
+      "energyInfrastructureTable": [
+        {
+          "idG": "a00000000-0000-4000-8000-000000000001",
+          "versionG": "1",
+          "tableName": "Synthetische Tabelle",
+          "energyInfrastructureSite": [
+            {
+              "idG": "a10000000-0000-4000-8000-000000000001",
+              "versionG": "1",
+              "lastUpdated": "2026-11-30T06:00:00+01:00",
+              "informationWebsite": [
+                {
+                  "urlLinkAddress": "https://beispiel-ladenetz.example/standort-1"
+                }
+              ],
+              "operatingHours": {
+                "afacOpenAllHours": {}
+              },
+              "locationReference": {
+                "locAreaLocation": {
+                  "coordinatesForDisplay": {
+                    "latitude": 52.52008,
+                    "longitude": 13.4049
+                  },
+                  "locLocationExtensionG": {
+                    "FacilityLocation": {
+                      "address": {
+                        "postcode": "10115",
+                        "city": {
+                          "values": [
+                            {
+                              "lang": "de",
+                              "value": "Berlin"
+                            }
+                          ]
+                        },
+                        "countryCode": "DE",
+                        "addressLine": [
+                          {
+                            "order": 0,
+                            "type": {
+                              "value": "street"
+                            },
+                            "text": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Beispielstraße 1"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "operator": {
+                "afacAnOrganisation": {
+                  "name": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Beispiel Ladenetz GmbH"
+                      }
+                    ]
+                  },
+                  "legalName": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Beispiel Ladenetz GmbH"
+                      }
+                    ]
+                  },
+                  "externalIdentifier": [
+                    {
+                      "identifier": "DE*SYA",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorId"
+                      }
+                    },
+                    {
+                      "identifier": "SYA",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorIdBNetzA"
+                      }
+                    }
+                  ]
+                }
+              },
+              "energyInfrastructureStation": [
+                {
+                  "idG": "a20000000-0000-4000-8000-000000000001",
+                  "versionG": "1",
+                  "lastUpdated": "2026-11-30T06:00:00+01:00",
+                  "externalIdentifier": [
+                    {
+                      "identifier": "9900001",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "stationIdBNetzA"
+                      }
+                    }
+                  ],
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "10115",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Berlin"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE",
+                            "addressLine": [
+                              {
+                                "order": 0,
+                                "type": {
+                                  "value": "street"
+                                },
+                                "text": {
+                                  "values": [
+                                    {
+                                      "lang": "de",
+                                      "value": "Beispielstraße 2"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          "timeZone": "+01:00"
+                        }
+                      },
+                      "coordinatesForDisplay": {
+                        "latitude": 52.52008,
+                        "longitude": 13.4049
+                      }
+                    }
+                  },
+                  "operator": {
+                    "afacAnOrganisation": {
+                      "name": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Beispiel Ladenetz GmbH"
+                          }
+                        ]
+                      },
+                      "legalName": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Beispiel Ladenetz GmbH"
+                          }
+                        ]
+                      },
+                      "externalIdentifier": [
+                        {
+                          "identifier": "DE*SYA",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorId"
+                          }
+                        },
+                        {
+                          "identifier": "SYA",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorIdBNetzA"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "numberOfRefillPoints": 2,
+                  "totalMaximumPower": 172000,
+                  "serviceType": [
+                    {
+                      "serviceType": {
+                        "value": "unattended"
+                      }
+                    }
+                  ],
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "a30000000-0000-4000-8000-000000000001",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T06:00:00+01:00",
+                        "externalIdentifier": [
+                          {
+                            "identifier": "DE*SYA*E1001*1",
+                            "typeOfIdentifier": {
+                              "value": "extendedG",
+                              "extendedValueG": "evseId"
+                            }
+                          }
+                        ],
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "ac"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          22000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2"
+                            },
+                            "maxPowerAtSocket": 22000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "a40000000-0000-4000-8000-000000000001",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T06:00:00+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.45
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "a30000000-0000-4000-8000-000000000002",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T06:00:00+01:00",
+                        "externalIdentifier": [
+                          {
+                            "identifier": "DE*SYA*E1001*2",
+                            "typeOfIdentifier": {
+                              "value": "extendedG",
+                              "extendedValueG": "evseId"
+                            }
+                          }
+                        ],
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          150000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 150000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "a40000000-0000-4000-8000-000000000002",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T06:00:00+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.55
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "idG": "a20000000-0000-4000-8000-000000000002",
+                  "versionG": "1",
+                  "lastUpdated": "2026-11-30T06:00:00+01:00",
+                  "externalIdentifier": [
+                    {
+                      "identifier": "9900002",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "stationIdBNetzA"
+                      }
+                    }
+                  ],
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "10115",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Berlin"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE",
+                            "addressLine": [
+                              {
+                                "order": 0,
+                                "type": {
+                                  "value": "street"
+                                },
+                                "text": {
+                                  "values": [
+                                    {
+                                      "lang": "de",
+                                      "value": "Beispielstraße 2"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          "timeZone": "+01:00"
+                        }
+                      },
+                      "coordinatesForDisplay": {
+                        "latitude": 52.52031,
+                        "longitude": 13.40512
+                      }
+                    }
+                  },
+                  "operator": {
+                    "afacAnOrganisation": {
+                      "name": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Beispiel Ladenetz GmbH"
+                          }
+                        ]
+                      },
+                      "legalName": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Beispiel Ladenetz GmbH"
+                          }
+                        ]
+                      },
+                      "externalIdentifier": [
+                        {
+                          "identifier": "DE*SYA",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorId"
+                          }
+                        },
+                        {
+                          "identifier": "SYA",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorIdBNetzA"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "numberOfRefillPoints": 1,
+                  "totalMaximumPower": 300000,
+                  "serviceType": [
+                    {
+                      "serviceType": {
+                        "value": "unattended"
+                      }
+                    }
+                  ],
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "a30000000-0000-4000-8000-000000000003",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T06:00:00+01:00",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          300000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 300000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "a40000000-0000-4000-8000-000000000003",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T06:00:00+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.59
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "idG": "a10000000-0000-4000-8000-000000000002",
+              "versionG": "1",
+              "lastUpdated": "2026-11-30T06:00:00+01:00",
+              "informationWebsite": [
+                {
+                  "urlLinkAddress": "https://muster-stadtwerke.example/standort-2"
+                }
+              ],
+              "operatingHours": {
+                "afacOpenAllHours": {}
+              },
+              "locationReference": {
+                "locAreaLocation": {
+                  "coordinatesForDisplay": {
+                    "latitude": 48.13743,
+                    "longitude": 11.57549
+                  },
+                  "locLocationExtensionG": {
+                    "FacilityLocation": {
+                      "address": {
+                        "postcode": "80331",
+                        "city": {
+                          "values": [
+                            {
+                              "lang": "de",
+                              "value": "München"
+                            }
+                          ]
+                        },
+                        "countryCode": "DE",
+                        "addressLine": [
+                          {
+                            "order": 0,
+                            "type": {
+                              "value": "street"
+                            },
+                            "text": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Musterweg 5"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      },
+                      "timeZone": "+01:00"
+                    }
+                  }
+                }
+              },
+              "operator": {
+                "afacAnOrganisation": {
+                  "name": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Muster Stadtwerke AG"
+                      }
+                    ]
+                  },
+                  "legalName": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Muster Stadtwerke AG"
+                      }
+                    ]
+                  },
+                  "externalIdentifier": [
+                    {
+                      "identifier": "DE*SYB",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorId"
+                      }
+                    },
+                    {
+                      "identifier": "SYB",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorIdBNetzA"
+                      }
+                    }
+                  ]
+                }
+              },
+              "energyInfrastructureStation": [
+                {
+                  "idG": "a20000000-0000-4000-8000-000000000003",
+                  "versionG": "1",
+                  "lastUpdated": "2026-11-30T06:00:00+01:00",
+                  "externalIdentifier": [
+                    {
+                      "identifier": "9900003",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "stationIdBNetzA"
+                      }
+                    }
+                  ],
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "80331",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "München"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE",
+                            "addressLine": [
+                              {
+                                "order": 0,
+                                "type": {
+                                  "value": "street"
+                                },
+                                "text": {
+                                  "values": [
+                                    {
+                                      "lang": "de",
+                                      "value": "Musterweg 5"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          "timeZone": "+01:00"
+                        }
+                      }
+                    }
+                  },
+                  "operator": {
+                    "afacAnOrganisation": {
+                      "name": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Muster Stadtwerke AG"
+                          }
+                        ]
+                      },
+                      "legalName": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Muster Stadtwerke AG"
+                          }
+                        ]
+                      },
+                      "externalIdentifier": [
+                        {
+                          "identifier": "DE*SYB",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorId"
+                          }
+                        },
+                        {
+                          "identifier": "SYB",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorIdBNetzA"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "numberOfRefillPoints": 1,
+                  "totalMaximumPower": 11000,
+                  "serviceType": [
+                    {
+                      "serviceType": {
+                        "value": "unattended"
+                      }
+                    }
+                  ],
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "a30000000-0000-4000-8000-000000000004",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T06:00:00+01:00",
+                        "externalIdentifier": [
+                          {
+                            "identifier": "DE*SYB*E2001*1",
+                            "typeOfIdentifier": {
+                              "value": "extendedG",
+                              "extendedValueG": "evseId"
+                            }
+                          }
+                        ],
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "ac"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          11000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2"
+                            },
+                            "maxPowerAtSocket": 11000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "a40000000-0000-4000-8000-000000000004",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "lastUpdated": "2026-11-30T06:00:00+01:00",
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.49
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
