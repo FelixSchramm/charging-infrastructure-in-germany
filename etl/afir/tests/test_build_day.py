@@ -1121,6 +1121,53 @@ def test_sites_snapshot_carry_forward_beats_older_raw_on_quiet_day(tmp_path: Pat
     )
 
 
+def test_sites_snapshot_applies_static_update_after_skipped_day(tmp_path: Path):
+    """A static update on a skipped day must beat an older carried snapshot."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    base_text = (FIXTURES / "stat_small.json").read_text(encoding="utf-8")
+
+    def with_postcode(postcode: str) -> bytes:
+        """Clone ``stat_small.json`` with a custom Berlin station postcode."""
+        return base_text.replace(
+            '"postcode": "10115"', f'"postcode": "{postcode}"'
+        ).encode("utf-8")
+
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10115"),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        _sub("stat-tesla", "stat", "101"),
+        (FIXTURES / "stat_tesla_like.json").read_bytes(),
+        datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    s1 = build_day(DAY1, tmp_path)
+    tesla1 = (
+        pd.read_parquet(s1.sites_path)
+        .loc[lambda d: d["offer_id"] == "stat-tesla"]
+        .reset_index(drop=True)
+    )
+
+    # Day 2 gets a newer raw package for STAT_OFFER, while DAY2 itself is never built,
+    # and stat-tesla's raw files are removed before building DAY3.
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        with_postcode("10117"),
+        datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+    )
+    shutil.rmtree(tmp_path / "raw" / "afir" / "stat" / "offer_id=stat-tesla")
+
+    s3 = build_day(DAY3, tmp_path)
+    sites3 = pd.read_parquet(s3.sites_path)
+    assert sites3.loc[lambda d: d["evse_id"] == EVSE_1, "postcode"].item() == "10117"
+    tesla3 = sites3.loc[lambda d: d["offer_id"] == "stat-tesla"].reset_index(drop=True)
+    pd.testing.assert_frame_equal(tesla3, tesla1)
+
+
 def test_last_built_day_not_updated_when_write_sites_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

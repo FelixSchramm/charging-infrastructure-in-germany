@@ -288,7 +288,7 @@ def _find_latest_static_payload(
     return None
 
 
-def _load_previous_sites(data_dir: Path, day: date) -> pd.DataFrame | None:
+def _load_previous_sites(data_dir: Path, day: date) -> tuple[date, pd.DataFrame] | None:
     """Load the latest ``afir_sites`` snapshot strictly before ``day``.
 
     Only partitions with ``snapshot_date < day`` are considered so re-runs are
@@ -296,8 +296,8 @@ def _load_previous_sites(data_dir: Path, day: date) -> pd.DataFrame | None:
 
     :param data_dir: pipeline data directory
     :param day: current ``Europe/Berlin`` calendar day
-    :return: previous snapshot DataFrame with :data:`SITES_SCHEMA` columns, or
-        ``None`` if no earlier snapshot exists
+    :return: ``(snapshot_date, DataFrame)`` with :data:`SITES_SCHEMA` columns,
+        or ``None`` if no earlier snapshot exists
     """
     sites_root = data_dir / "curated" / "afir_sites"
     if not sites_root.is_dir() or sites_root.is_symlink():
@@ -319,41 +319,42 @@ def _load_previous_sites(data_dir: Path, day: date) -> pd.DataFrame | None:
                 candidates.append((snap_day, Path(entry.path)))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    for _, snap_dir in candidates:
+    for snap_day, snap_dir in candidates:
         sites_file = snap_dir / _SITES_FILE
         if sites_file.is_file() and not sites_file.is_symlink():
-            return pd.read_parquet(sites_file)[SITES_SCHEMA.names]
+            return snap_day, pd.read_parquet(sites_file)[SITES_SCHEMA.names]
     return None
 
 
 def _load_static_master_data(
     data_dir: Path,
-    start_utc: datetime,
     end_utc: datetime,
-    prev_sites: pd.DataFrame | None = None,
+    prev_snapshot: tuple[date, pd.DataFrame] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the latest static points and ad-hoc tariffs across all static offers.
 
-    Uses the newest static raw package received during ``[start_utc, end_utc)``
-    per offer. When an offer has no new static package on the current day, its
-    charging-point rows are carried forward from ``prev_sites`` if available
-    (while raw tariffs from an earlier day are still loaded for
-    :func:`build_events`), or parsed from the newest raw package before
-    ``end_utc`` when no earlier snapshot exists for that offer.
+    Uses the newest static raw package received before ``end_utc`` per offer.
+    When ``prev_snapshot`` is available and an offer's newest raw package
+    arrived before the previous snapshot day's UTC end (i.e. no newer static
+    package arrived since that snapshot), its charging-point rows are carried
+    forward from ``prev_snapshot`` while older raw tariffs are still loaded for
+    :func:`build_events`.
 
     :param data_dir: pipeline data directory
-    :param start_utc: inclusive UTC start of the Berlin day
     :param end_utc: exclusive UTC end of the Berlin day
-    :param prev_sites: previous ``afir_sites`` snapshot strictly before the
-        current day, or ``None``
+    :param prev_snapshot: ``(snapshot_date, DataFrame)`` of the latest
+        ``afir_sites`` snapshot strictly before the current day, or ``None``
     :return: ``(sites_df, rates_df)`` combined across all static offers
     """
-    start_ts = pd.Timestamp(start_utc)
     stat_root = data_dir / RAW_DIR / "stat"
     prev_by_offer: dict[str, pd.DataFrame] = {}
-    if prev_sites is not None and not prev_sites.empty:
-        for offer_id, group in prev_sites.groupby("offer_id", sort=False):
-            prev_by_offer[str(offer_id)] = group
+    prev_cutoff_ts: pd.Timestamp | None = None
+    if prev_snapshot is not None:
+        prev_day, prev_sites = prev_snapshot
+        prev_cutoff_ts = pd.Timestamp(day_bounds_utc(prev_day)[1])
+        if not prev_sites.empty:
+            for offer_id, group in prev_sites.groupby("offer_id", sort=False):
+                prev_by_offer[str(offer_id)] = group
 
     point_frames: list[pd.DataFrame] = []
     tariff_frames: list[pd.DataFrame] = []
@@ -370,7 +371,11 @@ def _load_static_master_data(
             tariff_frames.append(rates)
 
         handled_offers.add(offer_id)
-        if arrived_at >= start_ts or offer_id not in prev_by_offer:
+        if (
+            prev_cutoff_ts is None
+            or arrived_at >= prev_cutoff_ts
+            or offer_id not in prev_by_offer
+        ):
             if not sites.empty:
                 point_frames.append(sites)
         else:
@@ -652,10 +657,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     assert start_utc.astimezone(BERLIN_TZ).date() == partition_day
 
     max_age_min = load_config().cursor_max_age_min
-    prev_sites = _load_previous_sites(base_dir, partition_day)
-    sites_df, rates_df = _load_static_master_data(
-        base_dir, start_utc, end_utc, prev_sites
-    )
+    prev_snapshot = _load_previous_sites(base_dir, partition_day)
+    sites_df, rates_df = _load_static_master_data(base_dir, end_utc, prev_snapshot)
     fetchlog = load_fetchlog(base_dir, partition_day)
     alive_df = alive_minutes(fetchlog, partition_day)
     gaps_df = gaps(fetchlog, partition_day, cursor_max_age_min=max_age_min)
