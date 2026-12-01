@@ -1,7 +1,7 @@
 ---
-next_role: REVIEWER
-current_issue: 65
-current_pr: 102
+next_role: WORKER
+current_issue: 66
+current_pr: null
 integration_branch: agents/afir
 issues: [64, 65, 66, 67, 68, 69, 70, 71, 72, 96, 73, 75, 74, 76, 78, 77, 79, 80, 81, 82, 83, 84, 85, 86, 87, 94, 88, 89, 90]
 ---
@@ -14,14 +14,15 @@ Updated after every completed Worker and Reviewer session.
 ## Done
 
 - #64 docs(afir): AFIR datasets, state model, paths, ADR deviation — PR #101 merged into `agents/afir`, issue closed.
+- #65 test(afir): synthetic DATEX II v3 fixtures — PR #102 merged into `agents/afir`, issue closed.
 
 ## In progress
 
-- #65 synthetic DATEX II v3 fixtures: PR #102 (`issue-65-afir-fixtures` -> `agents/afir`) is open and ready for review. `uv run pytest` (23 passed) and `uv run ruff check .` are green.
+- (nothing)
 
 ## Next step
 
-- `REVIEWER`: review PR #102 for issue #65. Check the files against the issue (`etl/afir/tests/fixtures/`, README per file, `etl/afir/tests/test_fixtures.py`), then merge with `gh pr merge` and close #65 manually.
+- `WORKER`: start issue #66, `feat(afir): Collector-Grundgerüst (Python-Paket und Docker-Dateien)` (branch `issue-66-<slug>` from `agents/afir`, PR against `agents/afir`).
 
 ## Open questions / decisions taken
 
