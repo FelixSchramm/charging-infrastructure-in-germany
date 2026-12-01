@@ -1,0 +1,337 @@
+{
+  "payload": {
+    "modelBaseVersionG": "3.6",
+    "profileNameG": "AFIR Energy Infrastructure",
+    "profileVersionG": "01-00-00G",
+    "aegiEnergyInfrastructureTablePublication": {
+      "lang": "de",
+      "publicationTime": "2026-11-30T08:00:00Z",
+      "publicationCreator": {
+        "country": "DE",
+        "nationalIdentifier": "DE-NAP-FiktivT"
+      },
+      "headerInformation": {
+        "confidentiality": {
+          "value": "noRestriction"
+        },
+        "informationStatus": {
+          "value": "test"
+        }
+      },
+      "energyInfrastructureTable": [
+        {
+          "idG": "b0000000-0000-4000-8000-000000000001",
+          "versionG": "1",
+          "tableName": "Synthetische Tabelle T",
+          "energyInfrastructureSite": [
+            {
+              "idG": "b1000000-0000-4000-8000-000000000001",
+              "versionG": "1",
+              "lastUpdated": "2026-11-30T08:00:00Z",
+              "informationWebsite": [
+                {
+                  "urlLinkAddress": "https://schnellladenetz-t.example/standort"
+                }
+              ],
+              "operatingHours": {
+                "afacOpenAllHours": {}
+              },
+              "locationReference": {
+                "locAreaLocation": {
+                  "coordinatesForDisplay": {
+                    "latitude": 53.55108,
+                    "longitude": 9.99368
+                  },
+                  "locLocationExtensionG": {
+                    "FacilityLocation": {
+                      "address": {
+                        "postcode": "20095",
+                        "city": {
+                          "values": [
+                            {
+                              "lang": "de",
+                              "value": "Hamburg"
+                            }
+                          ]
+                        },
+                        "countryCode": "DE",
+                        "addressLine": [
+                          {
+                            "order": 0,
+                            "type": {
+                              "value": "street"
+                            },
+                            "text": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Beispielallee 10"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      },
+                      "timeZone": "+01:00"
+                    }
+                  }
+                }
+              },
+              "operator": {
+                "afacAnOrganisation": {
+                  "name": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Schnellladenetz T GmbH"
+                      }
+                    ]
+                  },
+                  "legalName": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Schnellladenetz T GmbH"
+                      }
+                    ]
+                  },
+                  "externalIdentifier": [
+                    {
+                      "identifier": "DE*SYT",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorId"
+                      }
+                    }
+                  ]
+                }
+              },
+              "energyInfrastructureStation": [
+                {
+                  "idG": "b2000000-0000-4000-8000-000000000001",
+                  "versionG": "1",
+                  "lastUpdated": "2026-11-30T08:00:00Z",
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "20095",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Hamburg"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE",
+                            "addressLine": [
+                              {
+                                "order": 0,
+                                "type": {
+                                  "value": "street"
+                                },
+                                "text": {
+                                  "values": [
+                                    {
+                                      "lang": "de",
+                                      "value": "Beispielallee 10"
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          },
+                          "timeZone": "+01:00"
+                        }
+                      },
+                      "coordinatesForDisplay": {
+                        "latitude": 53.55108,
+                        "longitude": 9.99368
+                      }
+                    }
+                  },
+                  "operator": {
+                    "afacAnOrganisation": {
+                      "name": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Schnellladenetz T GmbH"
+                          }
+                        ]
+                      },
+                      "legalName": {
+                        "values": [
+                          {
+                            "lang": "de",
+                            "value": "Schnellladenetz T GmbH"
+                          }
+                        ]
+                      },
+                      "externalIdentifier": [
+                        {
+                          "identifier": "DE*SYT",
+                          "typeOfIdentifier": {
+                            "value": "extendedG",
+                            "extendedValueG": "operatorId"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "numberOfRefillPoints": 3,
+                  "totalMaximumPower": 750000,
+                  "serviceType": [
+                    {
+                      "serviceType": {
+                        "value": "unattended"
+                      }
+                    }
+                  ],
+                  "electricEnergy": [
+                    {
+                      "energyRate": [
+                        {
+                          "idG": "b4000000-0000-4000-8000-000000000001",
+                          "ratePolicy": {
+                            "value": "adHoc"
+                          },
+                          "lastUpdated": "2026-11-30T08:00:00Z",
+                          "applicableCurrency": [
+                            "EUR"
+                          ],
+                          "energyPrice": [
+                            {
+                              "priceType": {
+                                "value": "pricePerKWh"
+                              },
+                              "value": 0.31,
+                              "overallPeriod": {
+                                "overallStartTime": "2026-01-01T00:00:00+01:00",
+                                "validPeriod": [
+                                  {
+                                    "recurringTimePeriodOfDay": [
+                                      {
+                                        "startTimeOfPeriod": "00:00:00+01:00",
+                                        "endTimeOfPeriod": "04:00:00+01:00"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "priceType": {
+                                "value": "pricePerKWh"
+                              },
+                              "value": 0.51,
+                              "overallPeriod": {
+                                "overallStartTime": "2026-01-01T00:00:00+01:00",
+                                "validPeriod": [
+                                  {
+                                    "recurringTimePeriodOfDay": [
+                                      {
+                                        "startTimeOfPeriod": "04:00:00+01:00",
+                                        "endTimeOfPeriod": "23:59:59+01:00"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "DE*SYT*E0P16X1",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T08:00:00Z",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          250000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 250000
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "DE*SYT*E0P16X2",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T08:00:00Z",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          250000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 250000
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "DE*SYT*E0P16X3",
+                        "versionG": "1",
+                        "lastUpdated": "2026-11-30T08:00:00Z",
+                        "deliveryUnit": {
+                          "value": "kWh"
+                        },
+                        "currentType": {
+                          "value": "dc"
+                        },
+                        "numberOfConnectors": 1,
+                        "availableChargingPower": [
+                          250000
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 250000
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

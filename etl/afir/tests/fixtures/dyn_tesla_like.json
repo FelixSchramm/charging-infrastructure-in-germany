@@ -1,0 +1,112 @@
+{
+  "messageContainer": {
+    "payload": [
+      {
+        "modelBaseVersionG": "3.6",
+        "profileNameG": "AFIR Energy Infrastructure",
+        "profileVersionG": "01-00-00G",
+        "aegiEnergyInfrastructureStatusPublication": {
+          "lang": "de",
+          "publicationTime": "2026-11-30T08:00:17.148Z",
+          "publicationCreator": {
+            "country": "DE",
+            "nationalIdentifier": "DE-NAP-Fiktiv"
+          },
+          "headerInformation": {
+            "confidentiality": {
+              "value": "noRestriction"
+            },
+            "informationStatus": {
+              "value": "test"
+            }
+          },
+          "tableReference": [
+            {
+              "targetClass": "EnergyInfrastructureTable",
+              "idG": "b0000000-0000-4000-8000-000000000001",
+              "versionG": "1"
+            }
+          ],
+          "energyInfrastructureSiteStatus": [
+            {
+              "reference": {
+                "targetClass": "FacilityObject",
+                "idG": "b1000000-0000-4000-8000-000000000001",
+                "versionG": "1"
+              },
+              "lastUpdated": "2026-11-30T08:00:17.148Z",
+              "energyInfrastructureStationStatus": [
+                {
+                  "reference": {
+                    "targetClass": "FacilityObject",
+                    "idG": "b2000000-0000-4000-8000-000000000001",
+                    "versionG": "1"
+                  },
+                  "lastUpdated": "2026-11-30T08:00:17.148Z",
+                  "refillPointStatus": [
+                    {
+                      "aegiElectricChargingPointStatus": {
+                        "reference": {
+                          "targetClass": "FacilityObject",
+                          "idG": "DE*SYT*E0P16X1",
+                          "versionG": "1"
+                        },
+                        "lastUpdated": "2026-11-30T07:58:00Z",
+                        "status": {
+                          "value": "available"
+                        }
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPointStatus": {
+                        "reference": {
+                          "targetClass": "FacilityObject",
+                          "idG": "DE*SYT*E0P16X2",
+                          "versionG": "1"
+                        },
+                        "lastUpdated": "2026-11-30T07:30:12Z",
+                        "status": {
+                          "value": "occupied"
+                        }
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPointStatus": {
+                        "reference": {
+                          "targetClass": "FacilityObject",
+                          "idG": "DE*SYT*E0P16X3",
+                          "versionG": "1"
+                        },
+                        "lastUpdated": "2026-11-30T08:00:17.148Z",
+                        "status": {
+                          "value": "unknown"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "exchangeInformation": {
+      "exchangeContext": {
+        "codedExchangeProtocol": {
+          "value": "snapshotPull"
+        },
+        "exchangeSpecificationVersion": "3.6",
+        "supplierOrCisRequester": {
+          "name": "Synthetic Supplier T"
+        }
+      },
+      "dynamicInformation": {
+        "exchangeStatus": {
+          "value": "online"
+        },
+        "messageGenerationTimestamp": "2026-11-30T08:00:17.300Z"
+      }
+    }
+  }
+}
