@@ -22,7 +22,8 @@ Raspberry Pi:
    reconstruct events and end state (#77), stream events into
    ``curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet``, and
    compute daily minutes, occupancy, and prices (#79-#81).
-5. Write ``curated/afir_events/``, ``curated/afir_daily/``,
+5. Enrich ``afir_sites`` with district (AGS) and BNetzA register links (#86),
+   write ``curated/afir_events/``, ``curated/afir_daily/``,
    ``curated/afir_sites/`` (#85), and ``state/afir_state/`` (#82), then
    advance ``state/last_built_day`` only after every output has been written.
 """
@@ -60,7 +61,6 @@ from etl.afir.events import build_events
 from etl.afir.output import (
     _SITES_FILE,
     DAILY_SCHEMA,
-    SITES_SCHEMA,
     STATE_SCHEMA,
     _fsync_dir,
     _staging_dir,
@@ -71,6 +71,7 @@ from etl.afir.output import (
 )
 from etl.afir.parser.parse_dynamic import parse_dynamic
 from etl.afir.parser.parse_static import (
+    POINT_COLUMNS,
     _empty_points_df,
     _empty_tariffs_df,
     load_payload,
@@ -83,6 +84,7 @@ from etl.afir.retention import (
     _iter_offer_dirs,
     read_last_built_day,
 )
+from etl.afir.sites import enrich_sites, load_bnetza_register
 
 __all__ = [
     "DaySummary",
@@ -296,7 +298,7 @@ def _load_previous_sites(data_dir: Path, day: date) -> tuple[date, pd.DataFrame]
 
     :param data_dir: pipeline data directory
     :param day: current ``Europe/Berlin`` calendar day
-    :return: ``(snapshot_date, DataFrame)`` with :data:`SITES_SCHEMA` columns,
+    :return: ``(snapshot_date, DataFrame)`` with :data:`POINT_COLUMNS`,
         or ``None`` if no earlier snapshot exists
     """
     sites_root = data_dir / "curated" / "afir_sites"
@@ -322,7 +324,7 @@ def _load_previous_sites(data_dir: Path, day: date) -> tuple[date, pd.DataFrame]
     for snap_day, snap_dir in candidates:
         sites_file = snap_dir / _SITES_FILE
         if sites_file.is_file() and not sites_file.is_symlink():
-            return snap_day, pd.read_parquet(sites_file)[SITES_SCHEMA.names]
+            return snap_day, pd.read_parquet(sites_file)[POINT_COLUMNS]
     return None
 
 
@@ -391,7 +393,7 @@ def _load_static_master_data(
             kind="mergesort",
             na_position="last",
             ignore_index=True,
-        )[SITES_SCHEMA.names]
+        )[POINT_COLUMNS]
         if point_frames
         else _empty_points_df()
     )
@@ -764,9 +766,12 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
         os.replace(staged_events, events_target)
         _fsync_dir(events_target.parent)
 
+    register_df = load_bnetza_register() if not sites_df.empty else None
+    enriched_sites = enrich_sites(sites_df, register_df)
+
     daily_path = write_daily(all_daily, base_dir, partition_day)
     state_path = write_state(all_carry_out, base_dir, partition_day)
-    sites_path = write_sites(sites_df, base_dir, partition_day)
+    sites_path = write_sites(enriched_sites, base_dir, partition_day)
     _write_last_built_day(base_dir, partition_day)
 
     mean_coverage = (

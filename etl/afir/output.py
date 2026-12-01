@@ -1,11 +1,11 @@
-"""Daily AFIR tables and end state as Parquet on hal (#82, #85).
+"""Daily AFIR tables and end state as Parquet on hal (#82, #85, #86).
 
 The last step of the daily aggregation: join the minutes from
 :mod:`etl.afir.daily` (#79, #80) and the prices from :mod:`etl.afir.prices`
 (#81) into the ``afir_daily`` row of each charging point, and write it, the
-end state of :func:`etl.afir.events.build_events` (#77), and the daily static
-master-data snapshot ``afir_sites`` (#85) into the private data directory. A
-re-run replaces the day's partition.
+end state of :func:`etl.afir.events.build_events` (#77), and the enriched
+daily static master-data snapshot ``afir_sites`` (#85, #86) into the private
+data directory. A re-run replaces the day's partition.
 """
 
 from __future__ import annotations
@@ -117,8 +117,9 @@ STATE_SCHEMA = pa.schema(
     ]
 )
 
-# Mirrors ``parse_static.POINT_COLUMNS`` (#75); all columns except ``offer_id``
-# stay nullable so incomplete upstream master-data records are never dropped.
+# Mirrors ``parse_static.POINT_COLUMNS`` (#75) plus district (AGS) and BNetzA
+# register link columns (#86); all columns except ``offer_id`` stay nullable so
+# incomplete upstream records and offline/unmatched runs are never dropped.
 SITES_SCHEMA = pa.schema(
     [
         pa.field("offer_id", pa.string(), nullable=False),
@@ -136,6 +137,13 @@ SITES_SCHEMA = pa.schema(
         pa.field("max_power_kw", pa.float64()),
         pa.field("connector_types", pa.string()),
         pa.field("last_updated", pa.timestamp("ns", tz="UTC")),
+        pa.field("ags", pa.string()),
+        pa.field("kreis", pa.string()),
+        pa.field("bundesland", pa.string()),
+        pa.field("bnetza_ladestation_id", pa.string()),
+        pa.field("bnetza_ladepunkt_id", pa.string()),
+        pa.field("match_method", pa.string()),
+        pa.field("match_distance_m", pa.float64()),
     ]
 )
 
