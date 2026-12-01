@@ -119,8 +119,6 @@ def _iter_status_payload_objects(payload: dict[str, Any]) -> list[dict[str, Any]
         candidates = [mc_payload]
     elif isinstance(payload.get("payload"), dict):
         candidates = [payload["payload"]]
-    elif isinstance(payload.get("payload"), list):
-        candidates = [item for item in payload["payload"] if isinstance(item, dict)]
     elif isinstance(payload.get("aegiEnergyInfrastructureStatusPublication"), dict):
         candidates = [payload]
 
@@ -160,16 +158,9 @@ def _extract_update_currency(update: dict[str, Any]) -> str | None:
     if currency is not None:
         return currency
     fallback = update.get("currency")
-    if isinstance(fallback, str):
-        return _non_empty_str(fallback)
-    values = [_non_empty_str(c) for c in _as_list(fallback)]
-    non_empty = [c for c in values if c is not None]
-    if len(non_empty) > 1:
-        logger.warning(
-            "Multiple currencies in energyRateUpdate: %s; using first",
-            non_empty,
-        )
-    return non_empty[0] if non_empty else None
+    if fallback is None:
+        return None
+    return _extract_currency({"applicableCurrency": fallback, "idG": update.get("idG")})
 
 
 def _parse_rate_update(update: dict[str, Any], offer_id: str) -> dict[str, Any]:

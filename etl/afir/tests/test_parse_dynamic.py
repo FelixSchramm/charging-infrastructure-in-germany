@@ -570,3 +570,103 @@ def test_input_validation_errors():
         parse_dynamic({}, offer_id="o1", fetched_at="2026-12-01T00:00:00Z")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         parse_dynamic({}, offer_id="o1", fetched_at=datetime(2026, 12, 1, 0, 0, 0))
+
+
+def test_empty_sites_unknown_wrapper_and_fallback_shapes(caplog):
+    """Cover empty site lists, unknown point wrappers, and fallback input shapes.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    # 1. Valid dynamic root with empty site status list preserves package_info.
+    doc_empty_sites = {
+        "messageContainer": {
+            "exchangeInformation": {
+                "exchangeContext": {"codedExchangeProtocol": {"value": "deltaPush"}}
+            },
+            "payload": [
+                {
+                    "aegiEnergyInfrastructureStatusPublication": {
+                        "publicationTime": "2026-11-30T23:30:00+01:00",
+                        "energyInfrastructureSiteStatus": [],
+                    }
+                }
+            ],
+        }
+    }
+    df_empty, info_empty = parse_dynamic(
+        doc_empty_sites, offer_id="o-empty-sites", fetched_at=FETCHED_AT
+    )
+    assert df_empty.empty
+    assert list(df_empty.columns) == STATUS_COLUMNS
+    assert df_empty["price_kwh"].dtype == "float64"
+    assert str(df_empty["observed_at"].dtype) == "datetime64[ns, UTC]"
+    assert info_empty == {
+        "exchange_kind": "delta",
+        "publication_time": pd.Timestamp("2026-11-30T22:30:00Z"),
+    }
+
+    # 2. Unrecognized refillPointStatus wrapper is skipped while valid sibling parses.
+    doc_mixed_wrappers = _wrap_status(
+        {"reference": {"idG": "rp-valid"}, "status": {"value": "available"}}
+    )
+    doc_mixed_wrappers["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]["energyInfrastructureSiteStatus"][0]["energyInfrastructureStationStatus"][0][
+        "refillPointStatus"
+    ].insert(
+        0, {"otherRefillPointStatus": {"reference": {"idG": "rp-skip"}}}
+    )
+    df_mixed, _ = parse_dynamic(
+        doc_mixed_wrappers, offer_id="o-wrap", fetched_at=FETCHED_AT
+    )
+    assert list(df_mixed["refill_point_idg"]) == ["rp-valid"]
+
+    # 3. Top-level payload wrapper + energyRateUpdate direct idG and currency list.
+    doc_top_payload = {
+        "payload": {
+            "aegiEnergyInfrastructureStatusPublication": {
+                "publicationTime": "2026-11-30T22:00:00Z",
+                "energyInfrastructureSiteStatus": [
+                    {
+                        "energyInfrastructureStationStatus": [
+                            {
+                                "refillPointStatus": [
+                                    {
+                                        "aegiElectricChargingPointStatus": {
+                                            "reference": {"idG": "rp-top"},
+                                            "status": {"value": "available"},
+                                            "energyRateUpdate": [
+                                                {
+                                                    "idG": "rate-direct",
+                                                    "currency": ["EUR", "CHF"],
+                                                    "energyPrice": [
+                                                        {
+                                                            "priceType": {
+                                                                "value": "pricePerKWh"
+                                                            },
+                                                            "value": 0.5,
+                                                        }
+                                                    ],
+                                                }
+                                            ],
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+    }
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser"):
+        df_top, _ = parse_dynamic(
+            doc_top_payload, offer_id="o-top", fetched_at=FETCHED_AT
+        )
+    assert "Multiple currencies" in caplog.text
+    assert len(df_top) == 1
+    row = df_top.iloc[0]
+    assert row["energy_rate_idg"] == "rate-direct"
+    assert row["currency"] == "EUR"
+    assert row["price_kwh"] == pytest.approx(0.5)
