@@ -1,0 +1,22 @@
+# Build context is the repository root; send only what the AFIR image needs
+# and never copy local secrets or private .env files into image layers.
+*
+!pyproject.toml
+!uv.lock
+!etl
+!etl/**
+etl/**/__pycache__
+etl/**/*.pyc
+etl/afir/deploy
+etl/afir/deploy/**
+etl/afir/tests
+etl/afir/tests/**
+etl/afir/docs
+etl/afir/docs/**
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/subscriptions.json
