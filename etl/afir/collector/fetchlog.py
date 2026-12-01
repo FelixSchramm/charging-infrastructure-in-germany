@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +67,36 @@ class FetchLogResult:
             raise ValueError(f"unknown final_outcome {self.final_outcome!r}")
 
 
+def _append_line(
+    data_dir: Path, run_at: datetime, payload: Mapping[str, object]
+) -> Path:
+    """Append one JSON object line to the hourly fetch log.
+
+    :param data_dir: data directory of the pipeline
+    :param run_at: event time (timezone-aware); the file name uses it in UTC
+    :param payload: JSON-serializable record written as one line
+    :return: path of the hourly file the line was appended to
+    :raises ValueError: if ``run_at`` has no time zone
+    :raises OSError: if the file cannot be written
+    """
+    if run_at.tzinfo is None:
+        # astimezone() would read a naive time as local time and shift the hour.
+        raise ValueError("run_at has no time zone")
+    run_utc = run_at.astimezone(timezone.utc)
+    path = data_dir / FETCHLOG_DIR / f"date={run_utc:%Y-%m-%d}" / f"{run_utc:%H}Z.jsonl"
+
+    line = {"run_at": run_utc.isoformat(timespec="milliseconds"), **payload}
+    # json.dumps escapes newlines and non-ASCII text, so the entry is one ASCII line.
+    data = (json.dumps(line) + "\n").encode("ascii")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path
+
+
 def append_fetchlog(
     data_dir: Path, run_at: datetime, results: Iterable[FetchLogResult]
 ) -> Path:
@@ -85,25 +115,39 @@ def append_fetchlog(
     :raises ValueError: if ``run_at`` has no time zone
     :raises OSError: if the file cannot be written
     """
-    if run_at.tzinfo is None:
-        # astimezone() would read a naive time as local time and shift the hour.
-        raise ValueError("run_at has no time zone")
-    run_utc = run_at.astimezone(timezone.utc)
-    path = data_dir / FETCHLOG_DIR / f"date={run_utc:%Y-%m-%d}" / f"{run_utc:%H}Z.jsonl"
+    return _append_line(
+        data_dir, run_at, {"results": [asdict(result) for result in results]}
+    )
 
-    line = {
-        "run_at": run_utc.isoformat(timespec="milliseconds"),
-        "results": [asdict(result) for result in results],
-    }
-    # json.dumps escapes newlines and non-ASCII text, so the entry is one ASCII line.
-    data = (json.dumps(line) + "\n").encode("ascii")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return path
+def append_receiver_heartbeat(
+    data_dir: Path, run_at: datetime, packages: Mapping[str, int]
+) -> Path:
+    """Append one minute heartbeat of the push receiver (#96) to the fetch log.
+
+    Push subscriptions only deliver packages on status changes, so zero
+    packages in a minute is normal. This heartbeat lets coverage processing
+    (#78) distinguish a quiet minute from an outage of the receiver.
+
+    :param data_dir: data directory of the pipeline
+    :param run_at: heartbeat timestamp (timezone-aware); the file name uses UTC
+    :param packages: mapping from ``offer_id`` to number of push packages
+        received since the previous heartbeat
+    :return: path of the hourly file the line was appended to
+    :raises ValueError: if ``run_at`` has no time zone
+    :raises OSError: if the file cannot be written
+    """
+    return _append_line(
+        data_dir,
+        run_at,
+        {
+            "source": "receiver",
+            "alive": True,
+            "packages": {
+                str(offer_id): int(count) for offer_id, count in packages.items()
+            },
+        },
+    )
 
 
 def iter_fetchlog(path: Path) -> Iterator[dict]:

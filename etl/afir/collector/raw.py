@@ -84,7 +84,14 @@ def _raw_path(data_dir: Path, sub: Subscription, fetched_utc: datetime) -> Path:
 
 
 def append_raw(
-    data_dir: Path, sub: Subscription, result: FetchResult, fetched_at: datetime
+    data_dir: Path,
+    sub: Subscription,
+    result: FetchResult,
+    fetched_at: datetime,
+    *,
+    source: str | None = None,
+    received_at: str | None = None,
+    seq: int | None = None,
 ) -> RawWrite:
     """Append a ``data`` package to the hourly file of its offer.
 
@@ -95,8 +102,16 @@ def append_raw(
 
     :param data_dir: data directory of the collector
     :param sub: subscription the package belongs to
-    :param result: result of :func:`etl.afir.collector.client.fetch_one`
-    :param fetched_at: fetch time (timezone-aware); the file name uses it in UTC
+    :param result: result of :func:`etl.afir.collector.client.fetch_one` (or a
+        push receiver payload wrapped in :class:`FetchResult`)
+    :param fetched_at: fetch or receive time (timezone-aware); the file name
+        uses it in UTC
+    :param source: optional ingestion source label, e.g. ``"push"`` (#96);
+        omitted from the JSON record when ``None``
+    :param received_at: optional UTC timestamp string with nanosecond precision
+        for parallel push ordering (#96); omitted when ``None``
+    :param seq: optional per-process sequence number for push ordering (#96);
+        omitted when ``None``
     :return: path of the hourly file and number of bytes appended to it
     :raises ValueError: if ``result`` is not a ``data`` result with a body,
         ``fetched_at`` has no time zone or ``kind``/``offer_id`` is not a safe
@@ -113,7 +128,7 @@ def append_raw(
     fetched_utc = fetched_at.astimezone(timezone.utc)
     path = _raw_path(data_dir, sub, fetched_utc)
 
-    record = {
+    record: dict[str, object] = {
         "fetched_at": fetched_utc.isoformat(timespec="milliseconds"),
         "subscription_id": sub.subscription_id,
         "last_modified": result.last_modified,
@@ -123,6 +138,12 @@ def append_raw(
         # ISO-8859-1) lossless; json.dumps escapes them as \udcXX.
         "body": result.body.decode("utf-8", errors="surrogateescape"),
     }
+    if source is not None:
+        record["source"] = source
+    if received_at is not None:
+        record["received_at"] = received_at
+    if seq is not None:
+        record["seq"] = seq
     # json.dumps escapes newlines, so the record is exactly one line.
     member = gzip.compress((json.dumps(record) + "\n").encode("ascii"), mtime=0)
 

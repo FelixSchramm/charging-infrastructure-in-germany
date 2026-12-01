@@ -30,3 +30,45 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+
+  afir-receiver:
+    build:
+      context: ../../..
+      dockerfile: etl/afir/deploy/Dockerfile
+    image: afir-pipeline:local
+    command: ["python", "-m", "etl.afir.receiver.app"]
+    restart: always
+    init: true
+    stop_grace_period: 30s
+    # Internal Docker network only; Cloudflare Tunnel (#95) forwards to http://afir-receiver:8080.
+    expose:
+      - "${AFIR_RECEIVER_PORT:-8080}"
+    environment:
+      AFIR_DATA_DIR: ${AFIR_DATA_DIR:-/data}
+      AFIR_SUBSCRIPTIONS_FILE: ${AFIR_SUBSCRIPTIONS_FILE:-/secrets/subscriptions.json}
+      AFIR_PUSH_TOKEN: "${AFIR_PUSH_TOKEN:-}"
+      AFIR_RECEIVER_HOST: "${AFIR_RECEIVER_HOST:-0.0.0.0}"
+      AFIR_RECEIVER_PORT: "${AFIR_RECEIVER_PORT:-8080}"
+    volumes:
+      - "${AFIR_HOST_DATA_DIR:?Set AFIR_HOST_DATA_DIR in .env}:/data"
+      - "${AFIR_HOST_SECRETS_DIR:?Set AFIR_HOST_SECRETS_DIR in .env}:/secrets:ro"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import os, urllib.request; port = os.environ.get('AFIR_RECEIVER_PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

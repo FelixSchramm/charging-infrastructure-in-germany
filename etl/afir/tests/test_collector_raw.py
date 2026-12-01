@@ -288,3 +288,20 @@ def test_invalid_complete_lines_are_skipped(
 
     assert bodies == ["first", "second"]
     assert caplog.text.count("truncated or invalid line") == 2
+
+
+def test_push_metadata_fields_are_stored_when_provided(tmp_path: Path) -> None:
+    written = append_raw(
+        tmp_path,
+        SUB,
+        _data(),
+        NOW,
+        source="push",
+        received_at="2026-12-01T08:15:30.250123456+00:00",
+        seq=7,
+    )
+
+    (record,) = iter_raw(written.path)
+    assert record["source"] == "push"
+    assert record["received_at"] == "2026-12-01T08:15:30.250123456+00:00"
+    assert record["seq"] == 7

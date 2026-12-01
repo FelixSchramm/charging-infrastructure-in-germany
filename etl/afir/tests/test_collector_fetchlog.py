@@ -11,6 +11,7 @@ import pytest
 from etl.afir.collector.fetchlog import (
     FetchLogResult,
     append_fetchlog,
+    append_receiver_heartbeat,
     iter_fetchlog,
 )
 
@@ -222,3 +223,22 @@ def test_first_run_after_a_torn_line_is_lost_with_it(
         "2026-12-01T08:17:00.250+00:00",
     ]
     assert caplog.text.count("truncated or invalid line") == 1
+
+
+def test_receiver_heartbeat_writes_source_alive_and_packages(tmp_path: Path) -> None:
+    path = append_receiver_heartbeat(tmp_path, RUN_AT, {"offer-c": 4, "offer-d": 0})
+
+    assert path == tmp_path / "raw/afir/fetchlog/date=2026-12-01/08Z.jsonl"
+    assert list(iter_fetchlog(path)) == [
+        {
+            "run_at": "2026-12-01T08:15:30.250+00:00",
+            "source": "receiver",
+            "alive": True,
+            "packages": {"offer-c": 4, "offer-d": 0},
+        }
+    ]
+
+
+def test_receiver_heartbeat_rejects_naive_timestamp(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="time zone"):
+        append_receiver_heartbeat(tmp_path, datetime(2026, 12, 1, 8, 15), {})
