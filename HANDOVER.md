@@ -1,5 +1,5 @@
 ---
-next_role: REVIEWER
+next_role: WORKER
 current_issue: 77
 current_pr: 116
 integration_branch: agents/afir
@@ -31,11 +31,11 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- #77 implemented on `issue-77-afir-events` (`a125ae5`), open PR #116 against `agents/afir`. `uv run pytest` passed all 321 tests, including 19 event tests. Ruff and Black checks passed.
+- #77 is back with the worker on `issue-77-afir-events` (`a125ae5`), with PR #116 and the issue open. All 321 tests, Ruff, and Black passed. The reviewer reproduced a late snapshot leaving all four fixture points invalid, a replay reversing a status after Berlin midnight, and price updates disappearing when static tariff rows changed order. [Review findings and reproductions](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/116#issuecomment-7319952813)
 
 ## Next step
 
-- `REVIEWER` reviews PR #116 for issue #77, then merges it and closes the issue after verification.
+- `WORKER` fixes #77 on PR #116. Use the actual receipt time to place gaps, preserve gap timing and replay detection across Berlin days, and invalidate every point in the referenced static table when the offer IDs differ. Apply updates by tariff ID, restore the static price on snapshot recovery or first master-data match, and preserve the EVSE ID of untouched carry-in rows. Add regression tests for the review cases and return PR #116 to review.
 
 ## Open questions / decisions taken
 
