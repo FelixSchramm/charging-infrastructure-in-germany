@@ -7,16 +7,35 @@ import pandas as pd
 import pytest
 
 from etl.afir.coverage import alive_minutes, day_bounds_utc
-from etl.afir.daily import DAILY_MINUTE_COLUMNS, state_minutes
+from etl.afir.daily import DAILY_COLUMNS, DAILY_MINUTE_COLUMNS, state_minutes
 from etl.afir.events import build_events
 from etl.afir.parser.parse_dynamic import parse_dynamic
 from etl.afir.parser.parse_static import load_payload, parse_static
+from etl.afir.status import STATUS_CLASSES, to_status_class
 
 FIXTURES = Path(__file__).parent / "fixtures"
 OFFER = "offer-a"
 EVSE = "DE*ABC*E1"
 DAY = date(2026, 12, 1)  # CET: 1440 minutes
 MINUTE_COLUMNS = DAILY_MINUTE_COLUMNS[2:6]
+# Raw status that stands for a status class when a test names only the class.
+DEFAULT_RAW = {
+    "occupied": "charging",
+    "available": "available",
+    "out_of_order": "outOfOrder",
+    "unknown": "unknown",
+}
+
+
+def _status(value: str) -> tuple[str, str]:
+    """Split a test status into status class and raw status.
+
+    :param value: a status class, or a raw DATEX II status such as ``reserved``
+    :return: ``(status_class, raw_status)``
+    """
+    if value in STATUS_CLASSES:
+        return value, DEFAULT_RAW[value]
+    return to_status_class(value), value
 
 
 def _at(day: date, hours: float = 0) -> pd.Timestamp:
@@ -30,28 +49,40 @@ def _at(day: date, hours: float = 0) -> pd.Timestamp:
 
 
 def _events(*rows: tuple, offer: str = OFFER, evse: str | None = EVSE) -> pd.DataFrame:
-    """Build an event table from ``(ts, status_class, source)`` rows.
+    """Build an event table from ``(ts, status, source)`` rows.
 
-    :param rows: events in arrival order
+    :param rows: events in arrival order; the status is a class or a raw status
     :param offer: offer of all events
     :param evse: EVSE ID of all events
     :return: events with the columns that ``state_minutes`` reads
     """
-    frame = pd.DataFrame(rows, columns=["ts", "status_class", "source"])
+    frame = pd.DataFrame(rows, columns=["ts", "status", "source"])
     frame["ts"] = pd.to_datetime(frame["ts"], utc=True).astype("datetime64[ns, UTC]")
+    statuses = [_status(value) for value in frame.pop("status")]
+    frame["status_class"] = [status_class for status_class, _ in statuses]
+    frame["raw_status"] = [raw for _, raw in statuses]
     return frame.assign(offer_id=offer, evse_id=evse)
 
 
 def _carry(status: str, valid: bool = True, evse: str | None = EVSE) -> pd.DataFrame:
     """Build a one-row carry-in.
 
-    :param status: status class at the end of the previous day
+    :param status: status class or raw status at the end of the previous day
     :param valid: whether the delta chain was valid
     :param evse: EVSE ID of the point
     :return: carry-in with the columns that ``state_minutes`` reads
     """
+    status_class, raw_status = _status(status)
     return pd.DataFrame(
-        [{"offer_id": OFFER, "evse_id": evse, "status_class": status, "valid": valid}]
+        [
+            {
+                "offer_id": OFFER,
+                "evse_id": evse,
+                "status_class": status_class,
+                "raw_status": raw_status,
+                "valid": valid,
+            }
+        ]
     )
 
 
@@ -98,7 +129,7 @@ def test_whole_day_available_from_carry_in():
     """A valid carry-in without events fills the day with its status."""
     result = state_minutes(_events(), _carry("available"), _alive(), DAY)
 
-    assert list(result.columns) == DAILY_MINUTE_COLUMNS
+    assert list(result.columns) == DAILY_COLUMNS
     row = _row(result)
     assert _minutes(row) == [0, 1440, 0, 0]
     assert row["coverage_pct"] == 100
@@ -375,7 +406,7 @@ def test_empty_inputs_give_an_empty_table():
     result = state_minutes(events, None, _alive(), DAY)
 
     assert result.empty
-    assert list(result.columns) == DAILY_MINUTE_COLUMNS
+    assert list(result.columns) == DAILY_COLUMNS
 
 
 def test_accepts_the_output_of_build_events():
@@ -406,3 +437,251 @@ def test_accepts_the_output_of_build_events():
         [40, 0, 0, 1400],
         [0, 20, 0, 1420],
     ]
+
+
+def _count(result: pd.DataFrame, evse: str = EVSE) -> int:
+    """Return the ``occupancy_count`` of a point.
+
+    :param result: ``state_minutes`` result
+    :param evse: EVSE ID
+    :return: sessions that started on the day
+    """
+    return _row(result, evse)["occupancy_count"]
+
+
+def test_short_charging_under_30_seconds_does_not_count():
+    """Charging counts from 30 seconds on; the occupied minutes stay."""
+    second = pd.Timedelta(seconds=1)
+    events = pd.concat(
+        [
+            _events(
+                (_at(DAY, 10), "charging", "delta"),
+                (_at(DAY, 10) + 29 * second, "available", "delta"),
+            ),
+            _events(
+                (_at(DAY, 10), "charging", "delta"),
+                (_at(DAY, 10) + 30 * second, "available", "delta"),
+                evse="DE*ABC*E2",
+            ),
+        ]
+    )
+    carry = pd.concat([_carry("available"), _carry("available", evse="DE*ABC*E2")])
+
+    result = state_minutes(events, carry, _alive(), DAY)
+
+    assert _count(result) == 0
+    assert _count(result, "DE*ABC*E2") == 1
+
+
+def test_charging_past_22_is_cut_in_the_evening_utilization():
+    """The 06-22 utilization stops at 22:00, the daily one does not."""
+    events = _events(
+        (_at(DAY, 21), "charging", "delta"), (_at(DAY, 23), "available", "delta")
+    )
+
+    row = _row(state_minutes(events, _carry("available"), _alive(), DAY))
+
+    assert _minutes(row) == [120, 1320, 0, 0]
+    assert row["utilization_pct"] == pytest.approx(100 * 120 / 1440)
+    # 60 of 960 minutes between 06:00 and 22:00.
+    assert row["utilization_0622_pct"] == pytest.approx(100 * 60 / 960)
+    assert row["occupancy_count"] == 1
+
+
+def test_charging_before_06_is_cut_in_the_morning_utilization():
+    """Night charging that ends at 07:00 counts one hour in the window."""
+    events = _events(
+        (_at(DAY, 5), "charging", "delta"), (_at(DAY, 7), "available", "delta")
+    )
+
+    row = _row(state_minutes(events, _carry("available"), _alive(), DAY))
+
+    assert row["utilization_0622_pct"] == pytest.approx(100 * 60 / 960)
+
+
+@pytest.mark.parametrize(
+    ("day", "from_hour", "to_hour"),
+    [(date(2026, 3, 29), 5, 21), (date(2026, 10, 25), 7, 23)],
+)
+def test_daytime_window_is_local_time_on_clock_change_days(day, from_hour, to_hour):
+    """The window is 06:00-22:00 Berlin time, not a fixed offset from midnight."""
+    # Charging from 06:00 to 22:00 local time; the clock change shifts these
+    # instants to 5-21 h (spring) and 7-23 h (autumn) after midnight.
+    events = _events(
+        (_at(day, from_hour), "charging", "delta"),
+        (_at(day, to_hour), "available", "delta"),
+    )
+
+    row = _row(state_minutes(events, _carry("available"), _alive(day), day))
+
+    assert row["utilization_0622_pct"] == pytest.approx(100)
+
+
+def test_reserved_then_charging_counts_once_and_reserved_alone_never():
+    """Only the change to ``charging`` is an occupancy, not the reservation."""
+    events = pd.concat(
+        [
+            _events(
+                (_at(DAY, 10), "reserved", "delta"),
+                (_at(DAY, 10.5), "charging", "delta"),
+                (_at(DAY, 11), "available", "delta"),
+            ),
+            _events(
+                (_at(DAY, 10), "reserved", "delta"),
+                (_at(DAY, 11), "blocked", "delta"),
+                (_at(DAY, 12), "available", "delta"),
+                evse="DE*ABC*E2",
+            ),
+        ]
+    )
+    carry = pd.concat([_carry("available"), _carry("available", evse="DE*ABC*E2")])
+
+    result = state_minutes(events, carry, _alive(), DAY)
+
+    assert _count(result) == 1
+    assert _minutes(_row(result)) == [60, 1380, 0, 0]
+    assert _count(result, "DE*ABC*E2") == 0
+    assert _minutes(_row(result, "DE*ABC*E2")) == [120, 1320, 0, 0]
+
+
+def test_reserved_then_charging_from_build_events_counts():
+    """The change inside the class ``occupied`` reaches the daily count."""
+    sites, rates, carry = _available_since_yesterday()
+    packages = [
+        _package("delta", _at(DAY, 10), _at(DAY, 10), "reserved"),
+        _package("delta", _at(DAY, 10.5), _at(DAY, 10.5), "charging"),
+        _package("delta", _at(DAY, 11), _at(DAY, 11), "available"),
+    ]
+    events, _ = build_events(packages, sites, rates, carry)
+
+    row = _row(state_minutes(events, carry, _alive(), DAY))
+
+    assert row["occupancy_count"] == 1
+    assert _minutes(row) == [60, 1380, 0, 0]
+
+
+def test_gap_while_charging_is_one_session_unless_the_state_changed():
+    """``charging`` -> gap -> ``charging`` is not counted twice."""
+    same = _events(
+        (_at(DAY, 10), "charging", "delta"),
+        (_at(DAY, 11), "unknown", "gap"),
+        (_at(DAY, 12), "charging", "snapshot"),
+        (_at(DAY, 13), "available", "delta"),
+    )
+    changed = _events(
+        (_at(DAY, 10), "charging", "delta"),
+        (_at(DAY, 11), "unknown", "gap"),
+        (_at(DAY, 12), "available", "snapshot"),
+        (_at(DAY, 13), "charging", "delta"),
+        (_at(DAY, 14), "available", "delta"),
+        evse="DE*ABC*E2",
+    )
+    carry = pd.concat([_carry("available"), _carry("available", evse="DE*ABC*E2")])
+
+    result = state_minutes(pd.concat([same, changed]), carry, _alive(), DAY)
+
+    assert _count(result) == 1
+    assert _count(result, "DE*ABC*E2") == 2
+    # Charging 10-11 and 12-13, unknown during the gap from 11 to 12.
+    assert _minutes(_row(result)) == [120, 1260, 0, 60]
+
+
+def test_short_charging_parts_around_a_gap_add_up_to_one_session():
+    """The 30 seconds apply to the session, not to each part of it."""
+    second = pd.Timedelta(seconds=1)
+    events = _events(
+        (_at(DAY, 10), "charging", "delta"),
+        (_at(DAY, 10) + 20 * second, "unknown", "gap"),
+        (_at(DAY, 11), "charging", "snapshot"),
+        (_at(DAY, 11) + 20 * second, "available", "delta"),
+    )
+
+    assert _count(state_minutes(events, _carry("available"), _alive(), DAY)) == 1
+
+
+def test_price_event_inside_a_session_does_not_split_it():
+    """A second ``charging`` row (price change) continues the same session."""
+    second = pd.Timedelta(seconds=1)
+    events = _events(
+        (_at(DAY, 10), "charging", "delta"),
+        (_at(DAY, 10) + 20 * second, "charging", "delta"),
+        (_at(DAY, 10) + 40 * second, "available", "delta"),
+    )
+
+    assert _count(state_minutes(events, _carry("available"), _alive(), DAY)) == 1
+
+
+def test_session_over_midnight_counts_only_on_the_day_it_starts():
+    """The carry-in session is a continuation and never a new occupancy."""
+    next_day = DAY + timedelta(days=1)
+    first = state_minutes(
+        _events((_at(DAY, 23), "charging", "delta")), _carry("available"), _alive(), DAY
+    )
+    second = state_minutes(
+        _events((_at(next_day, 1), "available", "delta")),
+        _carry("charging"),
+        _alive(next_day),
+        next_day,
+    )
+
+    assert _count(first) == 1
+    assert _count(second) == 0
+    assert _minutes(_row(second))[0] == 60
+
+
+def test_charging_after_unknown_time_only_is_no_observed_change():
+    """Without a known earlier state the first charging is not a change."""
+    events = _events(
+        (_at(DAY, 10), "charging", "snapshot"), (_at(DAY, 11), "available", "delta")
+    )
+
+    result = state_minutes(events, _carry("available", valid=False), _alive(), DAY)
+
+    assert _count(result) == 0
+    assert _minutes(_row(result)) == [60, 780, 0, 600]
+
+
+def test_tesla_occupied_counts_as_charging():
+    """Tesla reports the raw status ``occupied`` while a car charges."""
+    events = _events(
+        (_at(DAY, 10), "occupied", "delta"), (_at(DAY, 11), "available", "delta")
+    ).assign(
+        raw_status=lambda frame: frame["raw_status"].replace("charging", "occupied")
+    )
+
+    assert _count(state_minutes(events, _carry("available"), _alive(), DAY)) == 1
+
+
+def test_day_without_known_minutes_has_no_utilization_and_no_count():
+    """Utilization is ``NaN`` without occupied or available time."""
+    carry = pd.concat(
+        [
+            _carry("available", valid=False),
+            _carry("out_of_order", evse="DE*ABC*E2"),
+        ]
+    )
+
+    result = state_minutes(_events(evse=None), carry, _alive(), DAY)
+
+    for evse in (EVSE, "DE*ABC*E2"):
+        row = _row(result, evse)
+        assert pd.isna(row["utilization_pct"])
+        assert pd.isna(row["utilization_0622_pct"])
+        assert row["occupancy_count"] == 0
+    assert _minutes(_row(result, "DE*ABC*E2")) == [0, 0, 1440, 0]
+
+
+def test_utilization_ignores_unknown_and_out_of_order_time():
+    """Only occupied and available minutes form the denominator."""
+    events = _events(
+        (_at(DAY, 6), "charging", "delta"),
+        (_at(DAY, 8), "out_of_order", "delta"),
+        (_at(DAY, 12), "available", "delta"),
+    )
+
+    row = _row(state_minutes(events, _carry("available"), _alive(), DAY))
+
+    # Occupied 120, available 360 + 720 = 1080 minutes of the whole day.
+    assert row["utilization_pct"] == pytest.approx(100 * 120 / 1200)
+    # In 06-22: 120 occupied, 600 available (12:00-22:00) and 240 out of order.
+    assert row["utilization_0622_pct"] == pytest.approx(100 * 120 / 720)

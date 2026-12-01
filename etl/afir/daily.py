@@ -1,9 +1,10 @@
-"""Daily minutes per status class and charging point (#79).
+"""Daily minutes, utilization and occupancy per charging point (#79, #80).
 
 The core of the daily AFIR aggregation: turn the state changes from
 :mod:`etl.afir.events` (#77) and the feed availability from
 :mod:`etl.afir.coverage` (#78) into the minutes each charging point spent in
-each status class on one ``Europe/Berlin`` calendar day.
+each status class on one ``Europe/Berlin`` calendar day, plus the utilization
+and the number of charging sessions (comparable with the OBELIS aggregate).
 """
 
 from __future__ import annotations
@@ -13,10 +14,15 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from etl.afir.coverage import day_bounds_utc
+from etl.afir.coverage import BERLIN_TZ, day_bounds_utc
 from etl.afir.status import STATUS_CLASSES
 
-__all__ = ["DAILY_MINUTE_COLUMNS", "state_minutes"]
+__all__ = [
+    "CHARGING_STATUSES",
+    "DAILY_COLUMNS",
+    "DAILY_MINUTE_COLUMNS",
+    "state_minutes",
+]
 
 _KEY = ["offer_id", "evse_id"]
 _NS_PER_MIN = 60 * 10**9
@@ -24,6 +30,18 @@ _NS_PER_MIN = 60 * 10**9
 _KNOWN_CLASSES = STATUS_CLASSES[:-1]
 _MINUTE_COLUMNS = [f"{status}_min" for status in STATUS_CLASSES]
 DAILY_MINUTE_COLUMNS = ["evse_id", "offer_id", *_MINUTE_COLUMNS, "coverage_pct"]
+DAILY_COLUMNS = [
+    *DAILY_MINUTE_COLUMNS,
+    "utilization_pct",
+    "utilization_0622_pct",
+    "occupancy_count",
+]
+# Raw statuses that mean a car is charging. ``reserved`` and ``blocked`` are in
+# the class ``occupied`` but nobody charges. Tesla reports ``occupied`` instead
+# of ``charging`` (see :mod:`etl.afir.status`).
+CHARGING_STATUSES = frozenset({"charging", "occupied"})
+_MIN_CHARGING_NS = 30 * 10**9
+_DAYTIME_HOURS = (6, 22)
 
 
 def _initial_rows(keys: pd.DataFrame, carried: pd.DataFrame) -> pd.DataFrame:
@@ -34,10 +52,14 @@ def _initial_rows(keys: pd.DataFrame, carried: pd.DataFrame) -> pd.DataFrame:
     stays ``unknown`` until its first snapshot.
 
     :param keys: unique ``offer_id`` / ``evse_id`` pairs of the day
-    :param carried: previous end state with ``status_class`` and ``valid``
-    :return: one row per pair with ``t`` = 0, ``status_class`` and ``valid``
+    :param carried: previous end state with ``status_class``, ``raw_status``
+        and ``valid``
+    :return: one row per pair with ``t`` = 0, ``status_class``, ``raw_status``
+        and ``valid``
     """
-    initial = keys.merge(carried[[*_KEY, "status_class", "valid"]], on=_KEY, how="left")
+    initial = keys.merge(
+        carried[[*_KEY, "status_class", "raw_status", "valid"]], on=_KEY, how="left"
+    )
     initial["status_class"] = initial["status_class"].fillna("unknown")
     initial["valid"] = initial["valid"].eq(True)
     return initial.assign(t=0)
@@ -92,13 +114,63 @@ def _round_to_minutes(nanoseconds: np.ndarray, day_minutes: int) -> np.ndarray:
     return minutes + (rank < missing[:, None])
 
 
+def _utilization_pct(
+    timeline: pd.DataFrame, status: pd.Series, counted: pd.Series
+) -> pd.Series:
+    """Share of the known time in which a point was occupied.
+
+    :param timeline: states with ``offer_id`` and ``evse_id``
+    :param status: effective status class of each timeline row
+    :param counted: alive nanoseconds of each row (0 for unknown rows)
+    :return: ``occupied / (occupied + available) * 100`` per point; ``NaN``
+        without any occupied or available time
+    """
+    parts = pd.DataFrame(
+        {
+            "occupied": counted.where(status == "occupied", 0),
+            "available": counted.where(status == "available", 0),
+        }
+    )
+    totals = parts.groupby([timeline["offer_id"], timeline["evse_id"]]).sum()
+    known = totals["occupied"] + totals["available"]
+    return (100 * totals["occupied"] / known).where(known > 0)
+
+
+def _occupancy_count(timeline: pd.DataFrame, status: pd.Series) -> pd.Series:
+    """Count the charging sessions that start on the day.
+
+    A session is a run of charging states of one point. Time without a known
+    state (gap, invalid chain) does not end it, so ``charging`` -> ``unknown``
+    -> ``charging`` is one session. It counts when it starts with an observed
+    change from a known state other than charging and charges for at least
+    30 seconds (within the day). A session that continues from the carry-in, or
+    that follows only unknown time, is not a change and does not count.
+
+    :param timeline: sorted states with ``offer_id``, ``evse_id``,
+        ``raw_status``, ``t`` and ``end``
+    :param status: effective status class of each timeline row
+    :return: sessions per point
+    """
+    charging = status.eq("occupied") & timeline["raw_status"].isin(CHARGING_STATUSES)
+    keys = [timeline["offer_id"], timeline["evse_id"]]
+    # 1 = charging, 0 = another known state, NaN = unknown; the state before
+    # each row is the last known one, so unknown time is skipped.
+    state = charging.astype(float).where(status != "unknown")
+    previous = state.groupby(keys).ffill().groupby(keys).shift()
+    session = (charging & (previous != 1)).groupby(keys).cumsum()
+    charged = (timeline["end"] - timeline["t"]).where(charging, 0)
+    length = charged.groupby([*keys, session]).transform("sum")
+    counted = charging & (previous == 0) & (length >= _MIN_CHARGING_NS)
+    return counted.groupby(keys).sum()
+
+
 def state_minutes(
     events: pd.DataFrame,
     carry_in: pd.DataFrame | None,
     alive: pd.DataFrame,
     day: date | str,
 ) -> pd.DataFrame:
-    """Count the minutes per status class for each charging point on one day.
+    """Count minutes, utilization and charging sessions of each point on one day.
 
     The day is the ``Europe/Berlin`` calendar day (1380, 1440, or 1500
     minutes). All calculation runs in UTC on exact timestamps and is rounded
@@ -118,14 +190,21 @@ def state_minutes(
     it has an event or a carry-in row; a point known to neither has no row. A
     point is one ``evse_id`` of one offer.
 
+    ``utilization_pct`` is ``occupied / (occupied + available) * 100`` and
+    ``utilization_0622_pct`` the same for 06:00-22:00 local time (``NaN``
+    without occupied or available time); both use the exact seconds before
+    rounding. ``occupancy_count`` counts the sessions of the raw status
+    ``charging`` (``occupied`` for Tesla) that start on the day and last at
+    least 30 seconds, see :func:`_occupancy_count`.
+
     :param events: ``build_events`` events with ``offer_id``, ``evse_id``,
-        ``ts``, ``status_class`` and ``source``
+        ``ts``, ``status_class``, ``raw_status`` and ``source``
     :param carry_in: end state of the previous day (``build_events`` carry-out
-        with ``valid``), or ``None``
+        with ``raw_status`` and ``valid``), or ``None``
     :param alive: ``coverage.alive_minutes`` result; an offer missing from it
         was never alive
     :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO string)
-    :return: one row per offer and ``evse_id`` with :data:`DAILY_MINUTE_COLUMNS`;
+    :return: one row per offer and ``evse_id`` with :data:`DAILY_COLUMNS`;
         the four minute columns sum to the length of the day and
         ``coverage_pct`` is the share of minutes that are not ``unknown``
     """
@@ -135,7 +214,7 @@ def state_minutes(
     day_ns = day_minutes * _NS_PER_MIN
 
     if carry_in is None:
-        carry_in = pd.DataFrame(columns=[*_KEY, "status_class", "valid"])
+        carry_in = pd.DataFrame(columns=[*_KEY, "status_class", "raw_status", "valid"])
     carried = carry_in[carry_in["evse_id"].notna()]
     # Earlier events stay: a package fetched after midnight can report a change
     # from before it, and only this day's run sees that package.
@@ -146,7 +225,10 @@ def state_minutes(
 
     changes = pd.DataFrame(
         {
-            **{column: changes[column] for column in [*_KEY, "status_class"]},
+            **{
+                column: changes[column]
+                for column in [*_KEY, "status_class", "raw_status"]
+            },
             "t": (changes["ts"] - start).astype("timedelta64[ns]").astype("int64"),
             # Only a snapshot restores and only a gap breaks the chain; a delta
             # keeps the validity it finds.
@@ -180,4 +262,18 @@ def state_minutes(
     minutes = _round_to_minutes(totals.to_numpy(dtype="int64"), day_minutes)
     result = pd.DataFrame(minutes, columns=_MINUTE_COLUMNS, index=totals.index)
     result["coverage_pct"] = 100 * (1 - result["unknown_min"] / day_minutes)
-    return result.reset_index()[DAILY_MINUTE_COLUMNS]
+    result["utilization_pct"] = _utilization_pct(timeline, status, counted)
+
+    # The same states cut to 06:00-22:00; the clock changes at night, so the
+    # window is 16 hours on every day.
+    midnight = start.tz_convert(BERLIN_TZ)
+    low, high = ((midnight.replace(hour=h) - start).value for h in _DAYTIME_HOURS)
+    daytime = timeline.assign(
+        t=timeline["t"].clip(low, high), end=timeline["end"].clip(low, high)
+    )
+    counted_daytime = pd.Series(
+        _alive_ns(daytime, alive, start, day_minutes), timeline.index
+    ).where(status != "unknown", 0)
+    result["utilization_0622_pct"] = _utilization_pct(timeline, status, counted_daytime)
+    result["occupancy_count"] = _occupancy_count(timeline, status)
+    return result.reset_index()[DAILY_COLUMNS]
