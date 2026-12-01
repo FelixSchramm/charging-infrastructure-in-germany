@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import shutil
 import signal
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -40,6 +41,7 @@ STATIC_POLL_INTERVAL = timedelta(hours=1)
 BACKOFF_INITIAL_MINUTES = 5
 BACKOFF_MAX_MINUTES = 60
 UNAVAILABLE_WARN_AFTER = timedelta(hours=24)
+BYTES_PER_GB = 1024**3
 
 Clock = Callable[[], datetime]
 Fetcher = Callable[[Subscription, Cursor | None, CollectorConfig], FetchResult]
@@ -200,6 +202,54 @@ def _update_backoff(
         )
 
 
+def _disk_usage_target(path: Path) -> Path:
+    """Return ``path`` or its nearest existing ancestor for ``shutil.disk_usage``.
+
+    :param path: configured data directory
+    :return: existing path on the target filesystem
+    """
+    candidate = path
+    while not candidate.exists() and candidate.parent != candidate:
+        candidate = candidate.parent
+    return candidate
+
+
+def _low_disk_error(config: CollectorConfig) -> str | None:
+    """Check whether free space on ``config.data_dir`` is below ``AFIR_MIN_FREE_GB``.
+
+    Logs a clear warning whenever free space is below the configured threshold
+    (or cannot be determined) so operators spot storage pressure on every cycle.
+
+    :param config: collector settings (``data_dir`` and ``min_free_gb``)
+    :return: short error string for the fetch log when space is too low,
+        otherwise ``None``
+    """
+    target = _disk_usage_target(config.data_dir)
+    try:
+        free_bytes = shutil.disk_usage(target).free
+    except OSError as exc:
+        logger.warning(
+            "Disk space check failed for %s (%s); skipping raw writes and "
+            "keeping cursors unchanged",
+            config.data_dir,
+            exc,
+        )
+        return f"disk space check failed: {type(exc).__name__}"
+
+    if free_bytes >= config.min_free_gb * BYTES_PER_GB:
+        return None
+
+    free_gb = free_bytes / BYTES_PER_GB
+    logger.warning(
+        "Low disk space on %s: %.2f GiB free, below AFIR_MIN_FREE_GB (%.2f GiB); "
+        "skipping raw writes and keeping cursors unchanged",
+        config.data_dir,
+        free_gb,
+        config.min_free_gb,
+    )
+    return f"low disk space ({free_gb:.2f} GiB free < {config.min_free_gb:g} GiB)"
+
+
 def drain_subscription(
     sub: Subscription,
     config: CollectorConfig,
@@ -251,6 +301,12 @@ def drain_subscription(
         )
 
     try:
+        # Check disk space before touching cursors: ``load_cursor`` would drop
+        # an expired cursor even if raw writes are paused.
+        disk_error = _low_disk_error(config)
+        if disk_error is not None:
+            return _entry("error", disk_error)
+
         with lock:
             lookup = load_cursor(sub, config, now=now())
         cursor = lookup.cursor
@@ -261,6 +317,9 @@ def drain_subscription(
             http_status = result.http_status
 
             if result.outcome == "data":
+                disk_error = _low_disk_error(config)
+                if disk_error is not None:
+                    return _entry("error", disk_error)
                 fetched_at = now()
                 append_raw(config.data_dir, sub, result, fetched_at)
                 packages += 1
@@ -375,31 +434,44 @@ def run_loop(
                 if _is_due(sub, run_at, backoffs, last_static_poll)
             ]
 
-            futures = [
-                (
-                    sub,
-                    executor.submit(
-                        drain_subscription,
+            disk_error = _low_disk_error(config)
+            if disk_error is not None:
+                results = [
+                    FetchLogResult(
+                        offer_id=sub.offer_id,
+                        subscription_id=sub.subscription_id,
+                        kind=sub.kind,
+                        final_outcome="error",
+                        error=disk_error,
+                    )
+                    for sub in due
+                ]
+            else:
+                futures = [
+                    (
                         sub,
-                        config,
-                        fetch_fn=fetch_fn,
-                        now=now,
-                        cursor_lock=cursor_lock,
-                        stop_event=stop,
-                    ),
-                )
-                for sub in due
-            ]
+                        executor.submit(
+                            drain_subscription,
+                            sub,
+                            config,
+                            fetch_fn=fetch_fn,
+                            now=now,
+                            cursor_lock=cursor_lock,
+                            stop_event=stop,
+                        ),
+                    )
+                    for sub in due
+                ]
 
-            results: list[FetchLogResult] = []
-            for sub, future in futures:
-                outcome = future.result()
-                if outcome is None:
-                    continue
-                results.append(outcome)
-                if sub.kind == "stat":
-                    last_static_poll[sub.subscription_id] = run_at
-                _update_backoff(sub, outcome.final_outcome, run_at, backoffs)
+                results = []
+                for sub, future in futures:
+                    outcome = future.result()
+                    if outcome is None:
+                        continue
+                    results.append(outcome)
+                    if sub.kind == "stat":
+                        last_static_poll[sub.subscription_id] = run_at
+                    _update_backoff(sub, outcome.final_outcome, run_at, backoffs)
 
             try:
                 append_fetchlog(config.data_dir, run_at, results)

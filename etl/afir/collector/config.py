@@ -8,6 +8,7 @@ repository) is loaded and validated by :func:`load_subscriptions`.
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ DEFAULT_BASE_URL = (
 DEFAULT_POLL_SECONDS = 30
 DEFAULT_MAX_PACKAGES_PER_DRAIN = 500
 DEFAULT_CURSOR_MAX_AGE_MIN = 60
+DEFAULT_MIN_FREE_GB = 10.0
 
 KINDS = ("dyn", "stat")
 MODES = ("pull", "push")
@@ -67,6 +69,9 @@ class CollectorConfig:
     :param max_packages_per_drain: package limit per subscription and cycle
     :param cursor_max_age_min: a stored cursor older than this many minutes is
         reset because buffered packages may have expired (#69)
+    :param min_free_gb: minimum free disk space in GiB required before writing
+        raw data; below this threshold raw writes pause and cursors stay
+        unchanged (#83)
     """
 
     data_dir: Path
@@ -77,6 +82,7 @@ class CollectorConfig:
     poll_seconds: int
     max_packages_per_drain: int
     cursor_max_age_min: int
+    min_free_gb: float = DEFAULT_MIN_FREE_GB
 
 
 def _env_text(env: Mapping[str, str], name: str, default: str) -> str:
@@ -106,6 +112,25 @@ def _env_positive_int(env: Mapping[str, str], name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
     if value < 1:
         raise ConfigError(f"{name} must be at least 1, got {value}")
+    return value
+
+
+def _env_positive_float(env: Mapping[str, str], name: str, default: float) -> float:
+    """Read a positive finite float environment value.
+
+    :param env: environment mapping
+    :param name: variable name
+    :param default: value used when the variable is unset or blank
+    :return: parsed finite float strictly greater than 0
+    :raises ConfigError: if the value is not a finite number > 0
+    """
+    raw = _env_text(env, name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{name} must be greater than 0, got {raw!r}")
     return value
 
 
@@ -139,6 +164,7 @@ def load_config(
         cursor_max_age_min=_env_positive_int(
             env, "AFIR_CURSOR_MAX_AGE_MIN", DEFAULT_CURSOR_MAX_AGE_MIN
         ),
+        min_free_gb=_env_positive_float(env, "AFIR_MIN_FREE_GB", DEFAULT_MIN_FREE_GB),
     )
 
 
