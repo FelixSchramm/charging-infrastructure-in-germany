@@ -19,9 +19,20 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "black>=26.10.1",
     "pytest>=9.1.1",
+    "ruff>=0.17.6",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["01_app", "."]
-testpaths = ["tests"]
+testpaths = ["tests", "etl/afir/tests"]
+
+# Lint scope: only the AFIR pipeline built by the agent relay. Older code is
+# formatted with black and was never linted; widen `include` when it is.
+[tool.ruff]
+line-length = 88
+include = ["etl/afir/**/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
