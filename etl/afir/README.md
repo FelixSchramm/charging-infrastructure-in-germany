@@ -276,6 +276,23 @@ Die Tageswerte rechnen mit genau vier Statusklassen (`STATUS_CLASSES`): `occupie
 
 **Live-Befunde:** Tesla meldet `occupied` statt `charging` (und im Snapshot 78 % `unknown`), weshalb `occupied` in #80 ebenfalls als Belegung zählt; der Qualitätsbericht (#89) weist je Angebot aus, welcher Belegt-Wert verwendet wird. EnBW meldete in der Stichprobe ausschließlich `available`, `charging` und `outOfOrder`.
 
+## Datenabdeckung und Lücken (`coverage.py`)
+
+Das Abdeckungsmodul liest das Abrufprotokoll (#71, einschließlich der Herzschläge des Push-Empfängers aus #96) für einen Kalendertag nach `Europe/Berlin` ein, bestimmt für jede Minute die Erreichbarkeit je dynamischem Angebot (#79) und meldet Kettenbrüche für die Zustandsfortschreibung (#77).
+
+| Funktion | Zweck |
+|---|---|
+| `day_bounds_utc(day)` | liefert das halboffene UTC-Intervall `[start_utc, end_utc)` für einen Kalendertag in `Europe/Berlin` (23, 24 oder 25 Stunden bei Sommer-/Winterzeitumstellung) |
+| `load_fetchlog(data_dir, day)` | liest alle UTC-Stundendateien unter `raw/afir/fetchlog/date=YYYY-MM-DD/HHZ.jsonl`, die den Berliner Kalendertag berühren (inkl. der UTC-Vortagesstunden); fehlende Dateien werden still übersprungen und zählen als Ausfall |
+| `alive_minutes(fetchlog, day)` | liefert ein `DataFrame` (`offer_id`, `minute` in UTC, `alive` als `bool`) über alle 1380, 1440 oder 1500 Minuten des Tages je Angebot |
+| `gaps(fetchlog, day, cursor_max_age_min=None)` | liefert ein `DataFrame` (`offer_id`, `gap_start`, `gap_end`, beide UTC) für jeden Kettenbruch des Tages |
+
+**Regeln:**
+
+- **Erreichbarkeit (`alive`):** Eine UTC-Minute ist für ein Angebot `alive = True`, wenn in dieser Minute mindestens ein Pull-Durchgang mit `final_outcome` `not_modified` oder `limit` endete oder ein Push-Herzschlag (`source == "receiver"`, `alive == True`) das Angebot enthielt (auch bei `0` Paketen). `empty` (204), `unavailable` (404), `error` und Minuten ohne Protokoll zählen als Ausfall (`alive = False`).
+- **Kettenbrüche (`gaps`):** Als Lücke gelten (1) zusammenhängende Ausfälle **strikt länger** als `AFIR_CURSOR_MAX_AGE_MIN` (Standard 60 Minuten, gelesen über `load_config()` oder optional per Parameter überschreibbar) als `[erste Ausfallminute, letzte Ausfallminute + 1 min]` sowie (2) jeder Durchgang mit `reset = True` als Zeitmarke `[run_at, run_at]`. Überlappende oder direkt aneinandergrenzende Lücken desselben Angebots werden zusammengeführt.
+- **Nur dynamische Angebote:** Einträge mit `kind == "stat"` werden ignoriert, da statische Abos nur stündlich abgefragt werden und keine Status-Deltakette führen. Einträge außerhalb des Tages oder mit fehlendem bzw. zeitzonenlosem `run_at` werden übersprungen (letztere mit `WARNING`).
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
