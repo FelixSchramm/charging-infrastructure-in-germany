@@ -262,6 +262,7 @@ def test_config_defaults() -> None:
     assert config.poll_seconds == 30
     assert config.max_packages_per_drain == 500
     assert config.cursor_max_age_min == 60
+    assert config.min_free_gb == 10.0
 
 
 def test_config_from_environment() -> None:
@@ -279,6 +280,7 @@ def test_config_from_environment() -> None:
             "AFIR_POLL_SECONDS": "5",
             "AFIR_MAX_PACKAGES_PER_DRAIN": "7",
             "AFIR_CURSOR_MAX_AGE_MIN": "15",
+            "AFIR_MIN_FREE_GB": "2.5",
         }
     )
 
@@ -290,6 +292,7 @@ def test_config_from_environment() -> None:
     assert config.poll_seconds == 5
     assert config.max_packages_per_drain == 7
     assert config.cursor_max_age_min == 15
+    assert config.min_free_gb == 2.5
 
 
 def test_config_blank_values_use_defaults() -> None:
@@ -298,12 +301,18 @@ def test_config_blank_values_use_defaults() -> None:
     :return: None
     """
     config = load_config(
-        {"AFIR_DATA_DIR": "  ", "AFIR_BASE_URL": "", "AFIR_POLL_SECONDS": " "}
+        {
+            "AFIR_DATA_DIR": "  ",
+            "AFIR_BASE_URL": "",
+            "AFIR_POLL_SECONDS": " ",
+            "AFIR_MIN_FREE_GB": " ",
+        }
     )
 
     assert config.data_dir == DEFAULT_DATA_DIR
     assert config.base_url == DEFAULT_BASE_URL
     assert config.poll_seconds == 30
+    assert config.min_free_gb == 10.0
 
 
 def test_config_cli_data_dir_wins(tmp_path: Path) -> None:
@@ -331,3 +340,14 @@ def test_config_invalid_numbers(name: str, value: str) -> None:
     """
     with pytest.raises(ConfigError, match=name):
         load_config({name: value})
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-3", "nan", "inf", "-inf"])
+def test_config_invalid_min_free_gb(value: str) -> None:
+    """Verify invalid ``AFIR_MIN_FREE_GB`` values raise ``ConfigError``.
+
+    :param value: invalid threshold value
+    :return: None
+    """
+    with pytest.raises(ConfigError, match="AFIR_MIN_FREE_GB"):
+        load_config({"AFIR_MIN_FREE_GB": value})

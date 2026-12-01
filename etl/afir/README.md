@@ -37,6 +37,7 @@ Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusamm
 - **Parallelität:** Bis zu 4 Abos gleichzeitig über `ThreadPoolExecutor` (`MAX_WORKERS = 4`), innerhalb eines Abos streng nacheinander. Zugriffe auf `cursor.json` werden über ein `threading.Lock` serialisiert, da `state.py` die Datei ohne Dateisperre liest und ersetzt.
 - **404-Pause (`unavailable`):** Exponentielle Pause von 5, 10, 20, 40 bis höchstens 60 Minuten bei erhaltenem Zeiger. Nach 24 Stunden durchgehend 404 erscheint eine deutliche Ablauf-Warnung im Log; bei Erholung wird die Pause zurückgesetzt.
 - **Fehlerisolation:** HTTP-Fehler, Ausnahmen beim Abruf oder beim Schreiben (z. B. ungültige `offer_id` oder `OSError`) betreffen nur das jeweilige Abo und brechen andere Abos nicht ab; bei fehlgeschlagenem `append_raw` wird der Zeiger nicht weitergesetzt. Python-Logzeilen enthalten nie die `subscription_id`.
+- **Speicherplatz-Wächter (`AFIR_MIN_FREE_GB`):** Prüft vor jedem Durchgang (und im Drain vor jedem `append_raw`) per `shutil.disk_usage` den freien Platz auf dem Datenverzeichnis. Fällt der freie Platz unter `AFIR_MIN_FREE_GB` (Standard `10` GiB, `1024³` Bytes je GiB), erscheinen in jedem Durchgang eine deutliche `WARNING`-Meldung und Einträge mit `final_outcome = "error"` im Abrufprotokoll; Rohdaten werden nicht geschrieben und `cursor.json` bleibt vollständig unverändert (auch veraltete Zeiger werden nicht gelöscht), damit keine Pakete verloren gehen. Sobald wieder genug Platz frei ist, läuft der Abruf automatisch weiter.
 - **Abschluss je Durchgang:** Schreibt eine Protokollzeile (`append_fetchlog`, #71 — auch bei 0 fälligen Abos) und eine Log-Zeile mit Zählern (`polled`, `skipped`, `packages`, `bytes`, `errors`, `unavailable`, `limit`, `resets`).
 - **Sauberes Beenden (`SIGTERM`/`SIGINT`):** Der Signal-Handler setzt nur ein `threading.Event`. Laufende Pakete werden noch in Rohdaten und Zeiger abgeschlossen (`final_outcome = "limit"` bei abgebrochenem Drain), danach schreibt der Durchgang das Abrufprotokoll und beendet sich mit Exit-Code `0`.
 - **Testbarkeit:** `fetch_fn`, `now` (Zeitquelle), `wait` und `stop_event` sind injizierbar, sodass Tests ohne Netzwerk und ohne Warten deterministisch laufen.
@@ -54,6 +55,7 @@ Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusamm
 | `AFIR_POLL_SECONDS` | `30` | Pause zwischen zwei Pull-Durchgängen (ganze Zahl ≥ 1) |
 | `AFIR_MAX_PACKAGES_PER_DRAIN` | `500` | Paketlimit je Abo und Durchgang (ganze Zahl ≥ 1) |
 | `AFIR_CURSOR_MAX_AGE_MIN` | `60` | ein gespeicherter Zeiger, dessen letzte Bestätigung länger her ist, wird zurückgesetzt (ganze Zahl ≥ 1, Minuten; [Zeiger](#zeiger-je-abo-collectorstatepy)) |
+| `AFIR_MIN_FREE_GB` | `10` | Mindest-Freispeicher in GiB (`1024³` Bytes) für Rohdatenschreibvorgänge; darunter pausiert der Collector Rohdaten und Zeiger und warnt in jedem Durchgang ([Aufbewahrung](#aufbewahrung-der-rohdaten-retentionpy)) |
 
 Die echte Abo-Liste liegt nie im Repository (`subscriptions.json` steht in `.gitignore`), sondern auf dem Betriebsrechner. Vorlage mit drei fiktiven Einträgen: [`deploy/subscriptions.example.json`](deploy/subscriptions.example.json). `load_subscriptions(path)` erwartet ein JSON-Array von Objekten:
 
@@ -347,10 +349,28 @@ Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `price_kwh_min`, `price_kwh_m
 
 `DAILY_SCHEMA` speichert das Datum als `date32`, Minuten und Zähler als `int32`, Anteile und Preise als `float64` und Kennungen und Währung als Strings. Mehrere Partitionen lassen sich mit `pd.read_parquet(..., partitioning=None)` einlesen, sodass die Spalte `date` aus den Dateien stammt. `STATE_SCHEMA` erhält unter anderem `ts` als UTC-Zeitstempel und `valid` als booleschen Wert. `pandas.read_parquet` stellt beim Einlesen des Endstands auch `DataFrame.attrs["afir_events"]` für die Zustandsfortschreibung wieder her.
 
+## Aufbewahrung der Rohdaten (`retention.py`)
+
+Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). `retention.py` löscht alte Rohdatenpartitionen nach der Aufbereitung; `curated/`, `serving/` und `state/` werden nie automatisch gelöscht. Aufruf über `python -m etl.afir.retention [--dry-run] [--data-dir <Pfad>]` sowie automatisch am Ende jedes Tageslaufs (#88).
+
+| Funktion / Konstante | Zweck |
+|---|---|
+| `cleanup_raw(data_dir, *, retention_days=None, dry_run=False, now=None)` | prüft `raw/afir/{dyn,stat,fetchlog}/.../date=<UTC>/` und löscht abgelaufene, vollständig aufbereitete Partitionen; liefert `RetentionResult(deleted, kept, bytes_freed, dry_run, last_built_day, cutoff_utc_day)` |
+| `berlin_days_for_utc_day(utc_day)` | liefert `(first_berlin_day, last_berlin_day)` für einen UTC-Kalendertag in `Europe/Berlin` |
+| `read_last_built_day(data_dir)` | liest das ISO-Datum (`YYYY-MM-DD`) aus `state/last_built_day`; fehlt die Datei oder ist sie ungültig, liefert die Funktion `None` (fail-closed: es wird nichts gelöscht) |
+| `resolve_retention_days(env=None, retention_days=None)` | liest `AFIR_RAW_RETENTION_DAYS` (Standard `14`, ganze Zahl ≥ 1; sonst `ConfigError`, CLI Exit-Code `2`) |
+
+**Regeln:**
+
+- **Alter:** Eine Partition `date=<UTC>` ist erst löschbar, wenn ihr UTC-Datum **strikt älter** als `AFIR_RAW_RETENTION_DAYS` relativ zum aktuellen UTC-Tag ist (`utc_day < today_utc - retention_days`; am Grenztag genau `retention_days` alt bleibt sie erhalten).
+- **Berliner Tagesüberlappung (`state/last_built_day`):** Da `Europe/Berlin` ganzjährig vor UTC liegt (UTC+1 / UTC+2), berührt jeder UTC-Tag `U` sowohl den Berliner Tag `U` als auch den Berliner Folgetag `U + 1` (ab 22:00 bzw. 23:00 UTC). Eine UTC-Partition wird daher **nur** gelöscht, wenn `last_built_day >= U + 1`. Fehlt `state/last_built_day` oder ist die Datei defekt, wird nichts gelöscht.
+- **Neuestes statisches Paket je Angebot:** Unter `raw/afir/stat/offer_id=<offer_id>/` wird die jeweils neueste bereits aufbereitete `date=<UTC>`-Partition mit mindestens einem lesbaren Rohpaket (`*.jsonl.gz` mit gültigem, nicht-leerem Datensatz) nie gelöscht, auch wenn sie älter als `AFIR_RAW_RETENTION_DAYS` ist (Stammdaten ändern sich selten, werden aber für spätere Tagesläufe und Nachholvorgänge gebraucht). Leere oder beschädigte `date=<UTC>`-Verzeichnisse ohne lesbares Paket zählen nicht und verdrängen keinen älteren gültigen Stand.
+- **Probelauf (`--dry-run`):** Protokolliert alle löschbaren Partitionen und ihre Byte-Größe, entfernt aber nichts auf der Platte. Symlinks, fremde Verzeichnisnamen und alles außerhalb von `raw/afir/{dyn,stat,fetchlog}` bleiben unberührt.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
 - `deploy/Dockerfile.dockerignore`: begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus.
 - `deploy/docker-compose.yml`: definiert `afir-collector` (`restart: unless-stopped`) und `afir-receiver` (`restart: always`, nur im internen Netz auf Port `8080`, Healthcheck auf `/health`), beide mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` folgt in #88.
-- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`).
+- `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`).
 - [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md): Betriebsanleitung für `hal` (Zertifikat, Einrichtung, Pull-Collector, Push-Empfänger, Speicher, Fehlersuche und Backup; der Tagesdienst folgt in #88).

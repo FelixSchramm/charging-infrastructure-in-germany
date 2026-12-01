@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from etl.afir.collector.client import Cursor, FetchResult
 from etl.afir.collector.config import DEFAULT_DATA_DIR, CollectorConfig, Subscription
 from etl.afir.collector.fetchlog import FETCHLOG_DIR, iter_fetchlog
 from etl.afir.collector.main import (
+    BYTES_PER_GB,
     _seconds_until_next_tick,
     drain_subscription,
     main,
@@ -30,6 +33,26 @@ from etl.afir.collector.state import CURSOR_FILE, load_cursor, save_cursor
 
 # ``python -m etl...`` resolves the package from the working directory.
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_DiskUsage = namedtuple("usage", ["total", "used", "free"])
+
+
+@pytest.fixture(autouse=True)
+def _ample_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mock plenty of free disk space so tests do not depend on host ``/tmp`` size.
+
+    :param monkeypatch: pytest monkeypatch fixture
+    :return: ``None``
+    """
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: _DiskUsage(
+            total=100 * BYTES_PER_GB,
+            used=50 * BYTES_PER_GB,
+            free=50 * BYTES_PER_GB,
+        ),
+    )
 
 
 class FakeClock:
@@ -67,6 +90,7 @@ def _make_config(
     poll_seconds: int = 30,
     max_packages_per_drain: int = 500,
     cursor_max_age_min: int = 60,
+    min_free_gb: float = 10.0,
     subscriptions_file: Path | None = None,
 ) -> CollectorConfig:
     """Build a :class:`CollectorConfig` rooted in ``tmp_path``.
@@ -75,6 +99,7 @@ def _make_config(
     :param poll_seconds: poll interval in seconds
     :param max_packages_per_drain: drain cap per subscription and cycle
     :param cursor_max_age_min: stale cursor age threshold in minutes
+    :param min_free_gb: minimum free disk space threshold in GiB
     :param subscriptions_file: optional path to subscriptions JSON
     :return: configured :class:`CollectorConfig`
     """
@@ -87,6 +112,7 @@ def _make_config(
         poll_seconds=poll_seconds,
         max_packages_per_drain=max_packages_per_drain,
         cursor_max_age_min=cursor_max_age_min,
+        min_free_gb=min_free_gb,
     )
 
 
@@ -969,3 +995,232 @@ def test_fetchlog_write_error_is_logged_without_crashing_loop(
 
     assert cycles == 1
     assert "Failed to write fetch log" in caplog.text
+
+
+def test_disk_guard_pauses_raw_and_cursor_but_writes_fetchlog_and_warns_each_cycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify low disk space stops raw writes and cursor updates while logging fetchlog.
+
+    :param tmp_path: temporary directory provided by pytest
+    :param monkeypatch: pytest monkeypatch fixture
+    :param caplog: pytest log capture fixture
+    :return: ``None``
+    """
+    start = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    config = _make_config(tmp_path, min_free_gb=10.0, cursor_max_age_min=60)
+    sub = _make_sub("101", offer_id="offer-low")
+
+    # Seed an already-stale cursor (> 60 min old) to prove the guard does not
+    # even let ``load_cursor`` delete it while disk space is low.
+    save_cursor(sub, _data_result(1), config, now=start - timedelta(hours=3))
+    cursor_before = (tmp_path / CURSOR_FILE).read_text(encoding="utf-8")
+
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: _DiskUsage(
+            total=64 * BYTES_PER_GB,
+            used=55 * BYTES_PER_GB,
+            free=9 * BYTES_PER_GB,
+        ),
+    )
+
+    fetch_calls = 0
+
+    def fail_if_called(
+        _s: Subscription, _cursor: Cursor | None, _cfg: CollectorConfig
+    ) -> FetchResult:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return _data_result(2)
+
+    clock = FakeClock(start)
+    stop = threading.Event()
+    waits = 0
+
+    def fake_wait(delay: float) -> None:
+        nonlocal waits
+        waits += 1
+        clock.advance(delay)
+        if waits >= 2:
+            stop.set()
+
+    with caplog.at_level(logging.WARNING, logger="etl.afir.collector.main"):
+        cycles = run_loop(
+            config,
+            [sub],
+            fetch_fn=fail_if_called,
+            now=clock,
+            wait=fake_wait,
+            stop_event=stop,
+        )
+
+    assert cycles == 2
+    assert fetch_calls == 0
+    assert (tmp_path / CURSOR_FILE).read_text(encoding="utf-8") == cursor_before
+    assert not (tmp_path / RAW_DIR / "dyn").exists()
+
+    warnings = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and "Low disk space" in rec.getMessage()
+    ]
+    assert len(warnings) == 2
+
+    runs = _read_single_fetchlog(tmp_path, start)
+    assert len(runs) == 2
+    for run in runs:
+        assert len(run["results"]) == 1
+        entry = run["results"][0]
+        assert entry["offer_id"] == "offer-low"
+        assert entry["final_outcome"] == "error"
+        assert entry["packages"] == 0
+        assert "low disk space" in entry["error"]
+
+
+def test_disk_guard_mid_drain_keeps_cursor_at_last_saved_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a mid-drain disk drop leaves the unsaved package's cursor intact.
+
+    :param tmp_path: temporary directory provided by pytest
+    :param monkeypatch: pytest monkeypatch fixture
+    :param caplog: pytest log capture fixture
+    :return: ``None``
+    """
+    start = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    config = _make_config(tmp_path, min_free_gb=10.0)
+    sub = _make_sub("101", offer_id="offer-mid")
+    clock = FakeClock(start)
+
+    # First check (drain start) and second check (before pkg 1) have plenty of
+    # space; third check (before pkg 2) drops below 10 GiB.
+    free_values = iter([20 * BYTES_PER_GB, 10 * BYTES_PER_GB, 5 * BYTES_PER_GB])
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: _DiskUsage(
+            total=64 * BYTES_PER_GB, used=0, free=next(free_values)
+        ),
+    )
+
+    responses = iter([_data_result(1), _data_result(2)])
+    with caplog.at_level(logging.WARNING, logger="etl.afir.collector.main"):
+        outcome = drain_subscription(
+            sub,
+            config,
+            fetch_fn=lambda *_a: next(responses),
+            now=clock,
+        )
+
+    assert outcome is not None
+    assert outcome.final_outcome == "error"
+    assert outcome.packages == 1
+    assert "low disk space" in (outcome.error or "")
+
+    raw_records = _read_raw_records(tmp_path, sub, start)
+    assert [json.loads(r["body"])["seq"] for r in raw_records] == [1]
+    assert load_cursor(sub, config, now=clock()).cursor == Cursor(
+        "Mon, 30 Nov 2026 08:00:01 GMT",
+        '"etag-1"',
+    )
+    assert "Low disk space" in caplog.text
+
+
+def test_disk_guard_resumes_when_space_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify polling resumes automatically once free space is back at threshold.
+
+    :param tmp_path: temporary directory provided by pytest
+    :param monkeypatch: pytest monkeypatch fixture
+    :return: ``None``
+    """
+    start = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    config = _make_config(tmp_path, min_free_gb=10.0)
+    sub = _make_sub("101", offer_id="offer-rec")
+    clock = FakeClock(start)
+    stop = threading.Event()
+
+    free_bytes = 2 * BYTES_PER_GB
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: _DiskUsage(total=64 * BYTES_PER_GB, used=0, free=free_bytes),
+    )
+
+    responses = iter([_data_result(1), FetchResult("not_modified", http_status=304)])
+
+    def fake_wait(delay: float) -> None:
+        nonlocal free_bytes
+        clock.advance(delay)
+        if free_bytes < 10 * BYTES_PER_GB:
+            # Exact boundary (10.0 GiB) must be allowed.
+            free_bytes = 10 * BYTES_PER_GB
+        else:
+            stop.set()
+
+    cycles = run_loop(
+        config,
+        [sub],
+        fetch_fn=lambda *_a: next(responses),
+        now=clock,
+        wait=fake_wait,
+        stop_event=stop,
+    )
+
+    assert cycles == 2
+    raw_records = _read_raw_records(tmp_path, sub, start)
+    assert len(raw_records) == 1
+    assert load_cursor(sub, config, now=clock()).cursor == Cursor(
+        "Mon, 30 Nov 2026 08:00:01 GMT",
+        '"etag-1"',
+    )
+
+
+def test_disk_guard_handles_oserror_and_nonexistent_data_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify ``disk_usage`` ``OSError`` pauses safely and missing dirs use parent.
+
+    :param tmp_path: temporary directory provided by pytest
+    :param monkeypatch: pytest monkeypatch fixture
+    :param caplog: pytest log capture fixture
+    :return: ``None``
+    """
+    start = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    nested = tmp_path / "does" / "not" / "exist"
+    config = _make_config(nested, min_free_gb=10.0)
+    sub = _make_sub("101", offer_id="offer-err")
+
+    seen_paths: list[Path] = []
+
+    def fail_usage(path: Path) -> object:
+        seen_paths.append(Path(path))
+        raise OSError("stale mount")
+
+    monkeypatch.setattr(shutil, "disk_usage", fail_usage)
+
+    with caplog.at_level(logging.WARNING, logger="etl.afir.collector.main"):
+        cycles = run_loop(
+            config,
+            [sub],
+            once=True,
+            fetch_fn=lambda *_a: _data_result(1),
+            now=FakeClock(start),
+        )
+
+    assert cycles == 1
+    assert seen_paths == [tmp_path]
+    assert "Disk space check failed" in caplog.text
+    runs = _read_single_fetchlog(nested, start)
+    assert runs[0]["results"][0]["final_outcome"] == "error"
+    assert "disk space check failed" in runs[0]["results"][0]["error"]
