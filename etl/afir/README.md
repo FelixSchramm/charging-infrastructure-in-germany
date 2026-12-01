@@ -304,6 +304,20 @@ Beide Tabellen enthalten `evse_id`, `refill_point_idg`, `offer_id`, `ts` (UTC), 
 - Die EVSE-ID beobachteter Punkte wird über die Ladepunkt-ID aufgelöst. Bei getrennten statischen und dynamischen Angeboten genügt eine eindeutige ID über die statischen Angebote hinweg. Bei mehrfach vergebener ID entscheidet die Angebotskennung. Fehlende Stammdaten ergeben `evse_id = None`. Das Modul zählt solche beobachteten Ladepunkte im Log je Angebot. Punkte ohne neue Meldung behalten ihre EVSE-ID aus dem Carry-in.
 - Der erste Ad-hoc-Tarif eines Ladepunkts liefert den Anfangspreis. Mehrere Zeilen desselben Tarifs liefern einen Anfangswert für Komponenten, deren Werte übereinstimmen. Ein Update kann über seine `energy_rate_idg` einen anderen Ad-hoc-Tarif auswählen. Liefert ein Paket mehrere passende Updates, hat der aktive Tarif Vorrang, falls das Paket ihn aktualisiert. Sonst bestimmt der erste passende Verweis den Tarif. Bei der Wiederherstellung per Snapshot und beim ersten Stammdatentreffer dient der passende Stammtarif als Preisbasis. Eine reine Preisänderung erhält die Publikationszeit, mit `observed_at` als Ersatz. Statusänderungen verwenden `observed_at`.
 
+## Minuten je Zustand und Tag (`daily.py`)
+
+`state_minutes(events, carry_in, alive, day)` zählt für einen Kalendertag nach `Europe/Berlin` (1380, 1440 oder 1500 Minuten) je Angebot und `evse_id`, wie lange der Ladepunkt in jeder Statusklasse war. `events` und `carry_in` stammen aus `build_events` (#77, `carry_in` ist der Endstand des Vortages oder `None`), `alive` aus `coverage.alive_minutes` (#78).
+
+Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `occupied_min`, `available_min`, `out_of_order_min`, `unknown_min` (ganze Minuten) und `coverage_pct`. Die vier Minutenspalten ergeben immer die Länge des Tages. `coverage_pct` ist der Anteil der Minuten, die nicht `unknown` sind, in Prozent. Die Spalte `date` und die weiteren Tagesgrößen ergänzt #82.
+
+**Regeln:**
+
+- **Rechnung:** Intern in UTC und auf den Zeitstempel genau. Ein Zustand gilt bis zum nächsten Event desselben Punktes und wird an der Tagesgrenze geteilt. Erst am Ende wird auf ganze Minuten gerundet, nach dem Verfahren des größten Rests, damit die Summe nicht um eine Minute abweicht.
+- **Tagesbeginn:** Der Zustand ist der letzte Stand aus `carry_in`, aber nur mit `valid = True`. Ohne gültigen Carry-in ist der Punkt `unknown` bis zu seinem ersten Snapshot-Event.
+- **Kettenbruch:** Ein `gap`-Event macht den Punkt `unknown` und ungültig. Deltas bis zum nächsten Snapshot-Event ändern daran nichts, denn die Statusklasse eines ungültigen Punktes bleibt `unknown` (das gilt auch für ein erstes Delta ohne Carry-in).
+- **Ausfall des Angebots:** Minuten, in denen das Angebot laut `alive` nicht erreichbar war, zählen als `unknown`, auch innerhalb eines bekannten Zustands. Ein Angebot, das in `alive` fehlt, war nie erreichbar, der ganze Tag ist dann `unknown`.
+- **Auswahl der Punkte:** Es zählen nur Events und Carry-in-Zeilen mit `evse_id` (die Zahl der übrigen gehört in den Qualitätsbericht, #89). Events außerhalb des Tages werden ignoriert. Ein Punkt erscheint, wenn er ein Event oder eine Carry-in-Zeile hat. Ein Punkt, der in keiner der beiden Tabellen steht, hat keine Zeile; #82 kann ihn bei Bedarf aus den Stammdaten mit einem ganz `unknown`en Tag ergänzen. Dieselbe `evse_id` in zwei Angeboten ergibt zwei Zeilen.
+
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
