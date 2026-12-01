@@ -199,7 +199,9 @@ def _parse_push_path(raw_path: str, expected_token: str) -> tuple[bool, str | No
     if len(parts) not in (3, 4) or parts[0] != "" or parts[1] != "push":
         return False, None
     token = parts[2]
-    if not token or not hmac.compare_digest(token, expected_token):
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), expected_token.encode("utf-8")
+    ):
         return False, None
     if len(parts) == 4:
         sub_id = parts[3]
@@ -527,11 +529,10 @@ def resolve_subscription(
             if sub.subscription_id == path_subscription_id:
                 return sub
 
-    # Prefer push subscriptions first, then any dynamic subscription, then all.
+    # Prefer push subscriptions first, then any dynamic subscription.
     pools: tuple[Sequence[Subscription], ...] = (
         [sub for sub in subscriptions if sub.mode == "push"],
         [sub for sub in subscriptions if sub.kind == "dyn"],
-        subscriptions,
     )
     ref_set = {ref.lower() for ref in info.table_references}
     if ref_set:
@@ -714,8 +715,8 @@ class PushRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        content_type = self.headers.get("Content-Type", "application/json")
-        info = _inspect_payload(body, content_type)
+        content_type = self.headers.get("Content-Type")
+        info = _inspect_payload(body, content_type or "")
         sub = resolve_subscription(self.server.subscriptions, path_sub_id, info)
 
         seq, received_utc, received_at = self.server.next_sequence_and_time()

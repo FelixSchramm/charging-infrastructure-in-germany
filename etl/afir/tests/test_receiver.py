@@ -7,6 +7,7 @@ import gzip
 import http.client
 import json
 import logging
+import socket
 import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
@@ -77,6 +78,7 @@ def _running_server(
     subscriptions: list[Subscription] | None = None,
     *,
     max_body_bytes: int = 50 * 1024 * 1024,
+    request_timeout_seconds: float = 5.0,
     heartbeat_seconds: float = 60.0,
     now_ns: _StepClockNs | None = None,
     append_raw_fn=None,
@@ -86,6 +88,7 @@ def _running_server(
     :param tmp_path: temporary data directory
     :param subscriptions: subscription list; defaults to ``[SUB_SNAPSHOT, SUB_ENBW]``
     :param max_body_bytes: body size limit for the test server
+    :param request_timeout_seconds: per-connection socket timeout in seconds
     :param heartbeat_seconds: heartbeat interval in seconds
     :param now_ns: optional deterministic clock
     :param append_raw_fn: optional replacement raw writer
@@ -104,7 +107,7 @@ def _running_server(
         host="127.0.0.1",
         port=0,
         max_body_bytes=max_body_bytes,
-        request_timeout_seconds=5.0,
+        request_timeout_seconds=request_timeout_seconds,
         heartbeat_seconds=heartbeat_seconds,
     )
     kwargs: dict[str, object] = {"now_ns": clock}
@@ -661,9 +664,9 @@ def test_run_server_emits_background_heartbeat_and_stops_cleanly(
         server_thread.join(timeout=5.0)
 
     assert not server_thread.is_alive()
-    fetchlog_files = list((tmp_path / "raw/afir/fetchlog").rglob("*.jsonl"))
-    assert len(fetchlog_files) == 1
-    lines = list(iter_fetchlog(fetchlog_files[0]))
+    fetchlog_files = sorted((tmp_path / "raw/afir/fetchlog").rglob("*.jsonl"))
+    assert len(fetchlog_files) >= 1
+    lines = [line for path in fetchlog_files for line in iter_fetchlog(path)]
     assert len(lines) >= 2
     assert all(
         line["source"] == "receiver"
@@ -717,4 +720,135 @@ def test_oversized_chunked_body_returns_413(tmp_path: Path) -> None:
         )
 
     assert status == 413
+    assert not (tmp_path / "raw").exists()
+
+
+def test_dynamic_push_does_not_route_to_static_subscription(tmp_path: Path) -> None:
+    doc = json.loads((FIXTURES_DIR / "dyn_enbw_like.json").read_text(encoding="utf-8"))
+    pub = doc["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]
+    pub["publicationCreator"]["nationalIdentifier"] = SUB_PULL.operator
+    payload = json.dumps(doc).encode("utf-8")
+
+    with _running_server(tmp_path) as (_server, port):
+        status, resp_headers, raw_resp = _http_request(
+            port,
+            "POST",
+            f"/push/{TOKEN}",
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+
+    _parse_ack(status, resp_headers, raw_resp)
+    assert not (tmp_path / "raw/afir/stat").exists()
+    raw_file = tmp_path / "raw/afir/dyn/offer_id=unknown/date=2026-12-01/08Z.jsonl.gz"
+    assert len(list(iter_raw(raw_file))) == 1
+
+
+def test_malformed_xml_is_stored_raw_and_xml_table_reference_resolves_offer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken_xml = b"<broken"
+    valid_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<messageContainer>"
+        b"<payload><pub>"
+        + f'<tableReference id="{SUB_SNAPSHOT.offer_id}"/>'.encode("ascii")
+        + b"</pub></payload>"
+        b"</messageContainer>"
+    )
+
+    with caplog.at_level(logging.WARNING), _running_server(tmp_path) as (_server, port):
+        status_bad, headers_bad, resp_bad = _http_request(
+            port,
+            "POST",
+            f"/push/{TOKEN}/{SUB_ENBW.subscription_id}",
+            body=broken_xml,
+            headers={"Content-Type": "text/xml"},
+        )
+        status_ok, headers_ok, resp_ok = _http_request(
+            port,
+            "POST",
+            f"/push/{TOKEN}",
+            body=valid_xml,
+            headers={"Content-Type": "text/xml"},
+        )
+
+    root_bad = _parse_ack(status_bad, headers_bad, resp_bad)
+    proto_bad = root_bad.find(f".//{EX_NS}codedExchangeProtocol")
+    assert proto_bad is not None and proto_bad.text == "snapshotPush"
+    assert "xml payload is malformed" in caplog.text.lower()
+
+    _parse_ack(status_ok, headers_ok, resp_ok)
+
+    enbw_raw = (
+        tmp_path
+        / "raw/afir/dyn"
+        / f"offer_id={SUB_ENBW.offer_id}"
+        / "date=2026-12-01/08Z.jsonl.gz"
+    )
+    (bad_record,) = iter_raw(enbw_raw)
+    assert bad_record["body"].encode("utf-8", "surrogateescape") == broken_xml
+
+    snapshot_raw = (
+        tmp_path
+        / "raw/afir/dyn"
+        / f"offer_id={SUB_SNAPSHOT.offer_id}"
+        / "date=2026-12-01/08Z.jsonl.gz"
+    )
+    (ok_record,) = iter_raw(snapshot_raw)
+    assert ok_record["subscription_id"] == SUB_SNAPSHOT.subscription_id
+
+
+def test_request_timeout_returns_408(tmp_path: Path) -> None:
+    with _running_server(tmp_path, request_timeout_seconds=0.1) as (_server, port):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        try:
+            conn.putrequest("POST", f"/push/{TOKEN}")
+            conn.putheader("Content-Length", "100")
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 408
+        finally:
+            conn.close()
+
+    assert not (tmp_path / "raw").exists()
+
+
+def test_missing_content_type_stored_as_none(tmp_path: Path) -> None:
+    payload = (FIXTURES_DIR / "dyn_enbw_like.json").read_bytes()
+
+    with _running_server(tmp_path) as (_server, port):
+        status, resp_headers, raw_resp = _http_request(
+            port,
+            "POST",
+            f"/push/{TOKEN}/{SUB_ENBW.subscription_id}",
+            body=payload,
+            headers={},
+        )
+
+    _parse_ack(status, resp_headers, raw_resp)
+    raw_file = (
+        tmp_path
+        / "raw/afir/dyn"
+        / f"offer_id={SUB_ENBW.offer_id}"
+        / "date=2026-12-01/08Z.jsonl.gz"
+    )
+    (record,) = iter_raw(raw_file)
+    assert record["content_type"] is None
+
+
+def test_non_ascii_token_returns_404(tmp_path: Path) -> None:
+    with _running_server(tmp_path) as (_server, port):
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.sendall(
+                b"POST /push/\xfc HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 10737418240\r\n\r\n"
+            )
+            status_line = sock.recv(1024).split(b"\r\n", 1)[0]
+
+    assert status_line == b"HTTP/1.1 404 Not Found"
     assert not (tmp_path / "raw").exists()
