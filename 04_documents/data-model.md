@@ -86,6 +86,82 @@ pipeline is live.
 | Partitioning | none needed (~14 KB) |
 | Notes | Different cadence from the BNetzA data — belongs in its own workflow, not the daily one. Join key: AGS. |
 
+### AFIR datasets (Mobilithek, processed on hal)
+
+AFIR dynamic and static data are fetched and processed on the Raspberry Pi 5 "hal", not in
+GitHub Actions (see [ADR 0001, "Deviation: AFIR on the Raspberry Pi"](adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi)).
+`raw/`, `curated/` and `state/` stay on hal; only the serving files go to R2. The day boundary
+for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay UTC.
+
+#### `afir_events` — status and price changes
+
+| | |
+| --- | --- |
+| Source | Mobilithek DATEX II v3 dynamic offers (snapshots + deltas), joined with `afir_sites` |
+| Cadence | daily (one run per Berlin day) |
+| Write pattern | **append-only** — new days are added; a re-run or a correction rewrites the affected month partition completely |
+| Partitioning | `year=YYYY/month=MM` |
+| Location | `curated/afir_events/` on hal |
+| Notes | One row per real change of status class or price field per charging point (`evse_id`, `refill_point_idg`, `offer_id`, `ts`, `status_class`, `raw_status`, prices, `currency`, `source` = `snapshot|delta|gap`). Built from the state model below. |
+
+#### `afir_daily` — one row per charging point and day
+
+| | |
+| --- | --- |
+| Source | `afir_events` plus the carry-in state of the previous day |
+| Cadence | daily |
+| Write pattern | full replace of the day's partition |
+| Partitioning | `date=YYYY-MM-DD` (Berlin day) |
+| Location | `curated/afir_daily/` on hal |
+| Notes | Schema (from #82): `date`, `evse_id`, `offer_id`, `occupied_min`, `available_min`, `out_of_order_min`, `unknown_min`, `coverage_pct`, `utilization_pct`, `utilization_0622_pct`, `occupancy_count`, `price_kwh_min`, `price_kwh_max`, `price_kwh_time_weighted`, `price_minute`, `price_session`, `currency`, `price_change_count`. |
+
+#### `afir_sites` — static master data
+
+| | |
+| --- | --- |
+| Source | Mobilithek DATEX II v3 static offers |
+| Cadence | daily snapshot (static offers change rarely; conditional GET returns 304 otherwise) |
+| Write pattern | full replace per snapshot |
+| Partitioning | `snapshot_date=YYYY-MM-DD` |
+| Location | `curated/afir_sites/` on hal |
+| Notes | Maps the internal charging point UUID (`refill_point_idg`) to the `evse_id` and the BNetzA station id (`stationIdBNetzA`, or the numeric `operatorIdBNetzA` on the station object). Without it the dynamic data cannot be evaluated: deltas only reference the UUID. |
+
+#### AFIR serving files in R2
+
+`serving/afir_kreis_day.parquet` (per `date`, `ags`, power class) and
+`serving/afir_operator_day.parquet` (per `date`, `operator_id`) hold the full history, are
+recomputed daily and uploaded as a whole to the R2 objects `afir/afir_kreis_day.parquet` and
+`afir/afir_operator_day.parquet`. A few MB per year.
+
+#### State model: snapshot + deltas
+
+The dynamic offers deliver a full snapshot (at the latest after 3,500 deltas or 6 hours) and in
+between only deltas with the changed charging points. The Mobilithek buffers the packages in
+arrival order; a new snapshot clears the buffer, and expired packages cannot be fetched again
+(Mobilithek profile, chapter 2.2; Technische Schnittstellenbeschreibung 1.3.2, chapters 4.3 and
+4.8). The status of a charging point is therefore only known by carrying the last state forward:
+
+- A **snapshot** sets the state of every contained charging point and marks the chain valid.
+- A **delta** changes only the contained charging points; all others keep their last state.
+- Each day starts from the end state of the previous day (`state/afir_state/`).
+- After a **gap** (collector outage, restart, lost packages) every charging point of the offer is
+  `unknown` until the next snapshot. Unknown minutes reduce `coverage_pct` instead of being
+  guessed.
+- Packages are processed in arrival order, not sorted by timestamp.
+
+#### Paths under `AFIR_DATA_DIR` (on hal)
+
+| Path | Content |
+| --- | --- |
+| `raw/afir/{dyn\|stat}/offer_id=<id>/date=<UTC>/<HH>Z.jsonl.gz` | packages exactly as received, one line per package, hourly files by UTC |
+| `raw/afir/fetchlog/date=<UTC>/<HH>Z.jsonl` | one line per request: offer, HTTP status, ETag, `Last-Modified`, receive time |
+| `curated/afir_events/year=YYYY/month=MM/` | `afir_events` |
+| `curated/afir_daily/date=YYYY-MM-DD/` | `afir_daily` |
+| `curated/afir_sites/snapshot_date=YYYY-MM-DD/` | `afir_sites` |
+| `serving/afir_kreis_day.parquet`, `serving/afir_operator_day.parquet` | files uploaded to R2 |
+| `state/cursor.json` | fetch cursor (ETag) per subscription |
+| `state/afir_state/date=YYYY-MM-DD/state.parquet` | end state per charging point as carry-in for the next day |
+
 ## Serving artefacts
 
 Derived from `curated/`, rebuilt on every ingest run.
@@ -108,3 +184,4 @@ pulling unchanged sources every night:
 | `update_daily` | charging points, sessions, weather | daily |
 | `update_monthly` | EV stock (KBA) | monthly |
 | `update_reference` | municipalities / geometries | manual / on change |
+| AFIR daily service on hal (Docker Compose, no workflow) | `afir_events`, `afir_daily`, `afir_sites`, AFIR serving files | continuous fetch, daily processing |
