@@ -48,7 +48,9 @@ def render_map(df: pd.DataFrame, gdf_districts, df_kba, f: Filters):
 
     m = folium.Map(
         location=MAP_CENTER,
-        tiles="CartoDB positron",
+        # CARTO-Kacheln brauchen inzwischen einen API-Key; Esri Light Gray ist frei.
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors",
         zoom_start=MAP_ZOOM,
         min_zoom=MAP_ZOOM,
         max_bounds=True,
