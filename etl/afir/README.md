@@ -26,7 +26,19 @@ Der Einstiegspunkt des Pull-Collectors ist `python -m etl.afir.collector.main`. 
 - `--once`: führt genau einen Durchgang aus und beendet den Prozess (für Tests und den ersten Live-Test).
 - `--data-dir <Pfad>`: überschreibt das Zielverzeichnis für Rohdaten, Zustand und Protokolle (Fallback: Umgebungsvariable `AFIR_DATA_DIR`, Standard `/data`).
 
-Im aktuellen Grundgerüst (#66) prüft und protokolliert `main.py` lediglich das aufgelöste Datenverzeichnis ohne Abos abzurufen. Eine ungültige Umgebungsvariable beendet den Start mit Exit-Code 2. Das Laden der Abo-Liste in die Abrufschleife, HTTP-Client und Speicherlogik folgen in #68–#72.
+Beim Start lädt `main()` die Konfiguration (`load_config`) und die Abo-Liste (`load_subscriptions`). Eine ungültige Umgebungsvariable oder eine fehlende bzw. fehlerhafte Abo-Liste beendet den Start mit Exit-Code `2`.
+
+Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusammen:
+
+- **Taktung:** Durchgang alle `AFIR_POLL_SECONDS` (Standard 30 s), auf die Uhr ausgerichtet (`_seconds_until_next_tick`), sodass sich Abrufdauern nicht aufsummieren.
+- **Auswahl je Durchgang:** Abos mit `mode: "push"` werden übersprungen (Empfänger #96). Dynamische Pull-Abos laufen in jedem Durchgang, statische beim Start und danach einmal pro Stunde.
+- **Drain je Abo:** `load_cursor` (#69) → sequentiell `fetch_one` (#68) → bei `data` erst `append_raw` (#70) und danach `save_cursor` (#69), bis `not_modified`, `empty`, `unavailable`, `error` oder `AFIR_MAX_PACKAGES_PER_DRAIN` (`final_outcome = "limit"`) erreicht ist. Bei `not_modified` und `empty` bestätigt `touch_cursor` den Zeiger; bei `unavailable`/`error` bleibt der Zeiger unverändert. Liefert `save_cursor` `False` (weder ETag noch `Last-Modified`), bricht der Drain dieses Abos als `error` ab, statt dasselbe Paket bis zum Limit zu wiederholen.
+- **Parallelität:** Bis zu 4 Abos gleichzeitig über `ThreadPoolExecutor` (`MAX_WORKERS = 4`), innerhalb eines Abos streng nacheinander. Zugriffe auf `cursor.json` werden über ein `threading.Lock` serialisiert, da `state.py` die Datei ohne Dateisperre liest und ersetzt.
+- **404-Pause (`unavailable`):** Exponentielle Pause von 5, 10, 20, 40 bis höchstens 60 Minuten bei erhaltenem Zeiger. Nach 24 Stunden durchgehend 404 erscheint eine deutliche Ablauf-Warnung im Log; bei Erholung wird die Pause zurückgesetzt.
+- **Fehlerisolation:** HTTP-Fehler, Ausnahmen beim Abruf oder beim Schreiben (z. B. ungültige `offer_id` oder `OSError`) betreffen nur das jeweilige Abo und brechen andere Abos nicht ab; bei fehlgeschlagenem `append_raw` wird der Zeiger nicht weitergesetzt. Python-Logzeilen enthalten nie die `subscription_id`.
+- **Abschluss je Durchgang:** Schreibt eine Protokollzeile (`append_fetchlog`, #71 — auch bei 0 fälligen Abos) und eine Log-Zeile mit Zählern (`polled`, `skipped`, `packages`, `bytes`, `errors`, `unavailable`, `limit`, `resets`).
+- **Sauberes Beenden (`SIGTERM`/`SIGINT`):** Der Signal-Handler setzt nur ein `threading.Event`. Laufende Pakete werden noch in Rohdaten und Zeiger abgeschlossen (`final_outcome = "limit"` bei abgebrochenem Drain), danach schreibt der Durchgang das Abrufprotokoll und beendet sich mit Exit-Code `0`.
+- **Testbarkeit:** `fetch_fn`, `now` (Zeitquelle), `wait` und `stop_event` sind injizierbar, sodass Tests ohne Netzwerk und ohne Warten deterministisch laufen.
 
 ## Konfiguration und Abo-Liste (`collector/config.py`)
 
