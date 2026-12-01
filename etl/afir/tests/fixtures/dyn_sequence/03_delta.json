@@ -1,0 +1,86 @@
+{
+  "messageContainer": {
+    "payload": [
+      {
+        "modelBaseVersionG": "3",
+        "profileNameG": "AFIR Energy Infrastructure",
+        "profileVersionG": "01-00-00",
+        "aegiEnergyInfrastructureStatusPublication": {
+          "lang": "de",
+          "publicationTime": "2026-11-30T23:44:20.000+01:00",
+          "publicationCreator": {
+            "country": "DE",
+            "nationalIdentifier": "DE-NAP-Fiktiv"
+          },
+          "headerInformation": {
+            "confidentiality": {
+              "value": "noRestriction"
+            },
+            "informationStatus": {
+              "value": "test"
+            }
+          },
+          "tableReference": [
+            {
+              "targetClass": "EnergyInfrastructureTable",
+              "idG": "a00000000-0000-4000-8000-000000000001",
+              "versionG": "1"
+            }
+          ],
+          "energyInfrastructureSiteStatus": [
+            {
+              "reference": {
+                "targetClass": "FacilityObject",
+                "idG": "a10000000-0000-4000-8000-000000000002",
+                "versionG": "1"
+              },
+              "lastUpdated": "2026-11-30T23:44:20.000+01:00",
+              "energyInfrastructureStationStatus": [
+                {
+                  "reference": {
+                    "targetClass": "FacilityObject",
+                    "idG": "a20000000-0000-4000-8000-000000000003",
+                    "versionG": "1"
+                  },
+                  "lastUpdated": "2026-11-30T23:44:20.000+01:00",
+                  "refillPointStatus": [
+                    {
+                      "aegiElectricChargingPointStatus": {
+                        "reference": {
+                          "targetClass": "FacilityObject",
+                          "idG": "a30000000-0000-4000-8000-000000000004",
+                          "versionG": "1"
+                        },
+                        "lastUpdated": "2026-11-30T23:44:20+01:00",
+                        "status": {
+                          "value": "available"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "exchangeInformation": {
+      "exchangeContext": {
+        "codedExchangeProtocol": {
+          "value": "deltaPull"
+        },
+        "exchangeSpecificationVersion": "3.0",
+        "supplierOrCisRequester": {
+          "name": "Beispiel Ladenetz GmbH"
+        }
+      },
+      "dynamicInformation": {
+        "exchangeStatus": {
+          "value": "online"
+        },
+        "messageGenerationTimestamp": "2026-11-30T23:44:20.640+01:00"
+      }
+    }
+  }
+}
