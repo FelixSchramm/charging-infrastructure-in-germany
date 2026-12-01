@@ -51,7 +51,7 @@ jobs:
 
       - name: Measure source
         run: |
-          uv run python scripts/measure_source.py \
+          uv run python etl/bnetza/measure_source.py \
             --url "${{ inputs.url }}" \
             --keep-columns "${{ inputs.keep_columns }}" \
             --top "${{ inputs.top }}"

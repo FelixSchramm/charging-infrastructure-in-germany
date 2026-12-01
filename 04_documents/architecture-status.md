@@ -66,8 +66,8 @@ the write pattern matches [data-model.md](data-model.md).
 
 ## Phase 4 — Cutover & decommission
 
-- [ ] Decision recorded: keep, freeze, or remove `scripts/update_data.py` /
-      `scripts/update_kba_data.py` (the parquet-in-Git path)
+- [ ] Decision recorded: keep, freeze, or remove `etl/bnetza/update_data.py` /
+      `etl/kba/update_kba_data.py` (the parquet-in-Git path)
 - [ ] `.github/workflows/update_data.yml` / `update_kba_data.yml` updated or retired
 - [ ] README.md data section rewritten (OQ-6)
 - [ ] CLAUDE.md paths/conventions updated to match
@@ -82,7 +82,7 @@ the write pattern matches [data-model.md](data-model.md).
 
 [plans/umgesetzt/2026-06-26_offizielle-api-implementierung.md](../plans/umgesetzt/2026-06-26_offizielle-api-implementierung.md)
 integrates the daily BNetzA REST API but still writes to the *existing* parquet-in-Git pipeline,
-not to R2. It went live in 2026-08 (`scripts/update_data_official.py`, daily cron in
+not to R2. It went live in 2026-08 (`etl/bnetza/update_data_official.py`, daily cron in
 `.github/workflows/update_data_api.yml`) and now provides the `fetch` step feeding the
 `charging_points` row in Phase 2 above. The `raw/`/`curated/`/`serving/` boxes there stay
 unchecked: they track the R2 write pattern from [data-model.md](data-model.md), which this

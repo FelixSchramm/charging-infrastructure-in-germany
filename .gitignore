@@ -17,3 +17,25 @@ __pycache__/
 
 # BNetzA API spec (privately sent, not cleared for redistribution)
 BNetzA_Liste der Ladesäulen*.yml
+
+# Private runtime configuration and machine credentials
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.pem
+*.key
+secrets/
+.streamlit/secrets.toml
+subscriptions.json
+
+# AFIR runtime and live samples belong outside the checkout
+/etl/afir/**/data/
+/etl/afir/**/raw/
+/etl/afir/**/curated/
+/etl/afir/**/serving/
+/etl/afir/**/state/
+/etl/afir/**/logs/
+/etl/afir/**/samples/
+/etl/afir/tests/fixtures/real/

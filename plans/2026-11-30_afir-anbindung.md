@@ -6,9 +6,7 @@
 > recherchiert wurde, und welche Korrekturen an den Issues daraus folgen.
 
 ## Erledigt am 30.11.2026
-- Maschinenzertifikat (`certificate.p12`, 6078 Bytes) aus der Mobilithek-Mail
-  geholt und auf hal unter `~/docker/afir/secrets/certificate.p12` abgelegt
-  (Ordner `700`, Datei `600`). **Nicht im Repo**, das Repo ist öffentlich.
+- Maschinenzugang eingerichtet und mTLS geprüft. Die lokale Betriebsdokumentation enthält Ablage, Zertifikatsdaten und Erneuerungstermin.
 - Offizielles AFIR-Profil der Mobilithek gesichtet
   (https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil, Version
   01-00-00, Doku-Revision 2 vom 10.04.2026) sowie die Technische
@@ -96,42 +94,18 @@ entscheiden.
   `https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3?subscriptionID=<id>`.
   Das Epic nennt `.../api/V1.0/subscription?subscriptionID=<id>`. Beide beim
   ersten Test ausprobieren und das Ergebnis in #68 nachtragen.
-- Pakete verfallen nach der Gültigkeitsdauer des Angebots: längere Ausfälle von
-  hal lassen sich nicht nachholen, nach einem Neustart neu initialisieren (Snapshot).
+- Pakete verfallen nach der Gültigkeitsdauer des Angebots: längere Ausfälle des
+  Collectors lassen sich nicht nachholen, nach einem Neustart neu initialisieren (Snapshot).
 
 ## Nächste Schritte
 
-> **Update 30.11.2026 abends:** A1 und A2 erledigt (Zertifikat gültig bis
-> 29.11.2028, PEM-Dateien liegen in `~/docker/afir/secrets/`). Endpunkt getestet:
-> nur `.../v1.0/subscription/datexv3?subscriptionID=` ist die API, die Variante aus
-> dem Epic liefert HTML. Ergebnisse und Bewertung des Epics:
-> `04_documents/afir-testbericht-2026-11-30.md`. Offen ist A3 (Abos).
+Der [erste Testbericht](../etl/afir/docs/afir-testbericht-2026-11-30.md) und der
+[EnBW-Feldkatalog](../etl/afir/docs/afir-enbw-datenfelder-2026-12-01.md) dokumentieren
+die bisherigen Abrufe. Für weitere Betreiber jeweils das statische und dynamische
+Angebot abonnieren. Auf dem Betriebsrechner mit dem Maschinenzertifikat testen.
+Zugangsdaten, persönliche Abo-Liste und Rohpakete liegen außerhalb des Checkouts.
+Für das Relay beobachtete Varianten mit synthetischen Testdaten nachbilden.
 
-### A. Manuell (Felix)
-1. Passwort aus der SMS lokal hinterlegen, z. B. in `~/docker/afir/secrets/.env`
-   als `MOBILITHEK_CERT_PASSWORD` (`chmod 600`).
-2. Zertifikat in PEM umwandeln und Ablaufdatum notieren (#61):
-   ```bash
-   cd ~/docker/afir/secrets
-   openssl pkcs12 -in certificate.p12 -clcerts -nokeys -out client.crt.pem
-   openssl pkcs12 -in certificate.p12 -nocerts -nodes -out client.key.pem
-   chmod 600 client.*.pem
-   openssl x509 -in client.crt.pem -noout -subject -issuer -enddate
-   ```
-   Bei einem Fehler wie „unsupported algorithm RC2-40-CBC“ zusätzlich `-legacy`
-   angeben.
-3. In der Mobilithek die Rolle „Bestellmanagement“ setzen, nach
-   `AFIR-recharging` suchen und zunächst **3 bis 5 große Betreiber**
-   abonnieren, jeweils `stat` und `dyn`. Die Subskriptions-IDs notieren.
-
-### B. Erster Live-Test (gemeinsam, sobald A erledigt)
-```bash
-cd ~/docker/afir/secrets
-curl -sS -D - -o /tmp/afir_stat.json.gz \
-  --cert client.crt.pem --key client.key.pem \
-  -H 'Accept-Encoding: gzip' \
-  'https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3?subscriptionID=<STAT_ID>'
-```
 Prüfen und in #61/#68 notieren:
 - [ ] Welcher Endpunkt funktioniert (`/datexv3?` oder `?subscriptionID=` direkt)
 - [ ] Header `Last-Modified` und `ETag` vorhanden? Funktioniert `If-None-Match`?
@@ -139,7 +113,7 @@ Prüfen und in #61/#68 notieren:
 - [ ] Dynamisch: `codedExchangeProtocol` im `messageContainer` (Snapshot oder Delta),
       wie viele Pakete pro Minute bis zum ersten 304
 - [ ] Ist `stationIdBNetzA` gefüllt, und trifft es IDs im BNetzA-Register?
-- [ ] Danach Pakete gekürzt als echte Fixtures sichern (#63)
+- [ ] Echte Pakete für lokale Prüfungen privat sichern und Varianten synthetisch für das Relay nachbilden (#63/#65)
 
 ### C. Anpassungen an den Issues
 
