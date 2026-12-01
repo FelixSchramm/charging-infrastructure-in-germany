@@ -1,0 +1,676 @@
+"""Tests for the static DATEX II v3 parser (etl/afir/parser/parse_static.py)."""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from etl.afir.collector.client import FetchResult
+from etl.afir.collector.config import Subscription
+from etl.afir.collector.raw import append_raw, iter_raw
+from etl.afir.parser.parse_static import (
+    POINT_COLUMNS,
+    TARIFF_COLUMNS,
+    load_payload,
+    parse_static,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _wrap_point(
+    point: dict[str, Any],
+    station_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a minimal static DATEX II payload around one charging point.
+
+    :param point: ``aegiElectricChargingPoint`` dict
+    :param station_extra: optional extra fields merged into the station dict
+    :return: minimal static publication dict
+    """
+    station: dict[str, Any] = {
+        "idG": "st1",
+        "refillPoint": [{"aegiElectricChargingPoint": point}],
+    }
+    if station_extra:
+        station.update(station_extra)
+    return {
+        "payload": {
+            "aegiEnergyInfrastructureTablePublication": {
+                "energyInfrastructureTable": [
+                    {
+                        "energyInfrastructureSite": [
+                            {
+                                "idG": "s1",
+                                "energyInfrastructureStation": [station],
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+
+# ---------------------------------------------------------------------------
+# load_payload
+# ---------------------------------------------------------------------------
+
+
+def test_load_payload_json_path_and_str():
+    """Load plain JSON via Path and str path.
+
+    :return: None
+    """
+    path = FIXTURES / "stat_small.json"
+    from_path = load_payload(path)
+    from_str = load_payload(str(path))
+    assert from_path == from_str
+    assert "payload" in from_path
+
+
+def test_load_payload_gzip_path():
+    """Load gzip-compressed JSON fixture and verify equality with plain JSON.
+
+    :return: None
+    """
+    plain = load_payload(FIXTURES / "stat_small.json")
+    compressed = load_payload(FIXTURES / "stat_small.json.gz")
+    assert compressed == plain
+
+
+def test_load_payload_plain_and_gzip_bytes():
+    """Load plain JSON bytes, UTF-8 BOM bytes, and gzipped bytes.
+
+    :return: None
+    """
+    raw = (FIXTURES / "stat_small.json").read_bytes()
+    expected = load_payload(FIXTURES / "stat_small.json")
+    assert load_payload(raw) == expected
+    assert load_payload(b"\xef\xbb\xbf" + raw) == expected
+    assert load_payload(gzip.compress(raw)) == expected
+
+
+def test_load_payload_from_raw_storage_roundtrip(tmp_path):
+    """Load a static payload stored via ``append_raw`` and read via ``iter_raw``.
+
+    :param tmp_path: pytest temporary directory
+    :return: None
+    """
+    raw_bytes = (FIXTURES / "stat_small.json").read_bytes()
+    sub = Subscription(
+        offer_id="offer-stat",
+        subscription_id="101",
+        kind="stat",
+        operator="Test",
+    )
+    result = FetchResult(
+        outcome="data",
+        http_status=200,
+        body=raw_bytes,
+        last_modified="Mon, 30 Nov 2026 06:00:00 GMT",
+        etag='"etag-1"',
+        content_type="application/json",
+    )
+    written = append_raw(
+        tmp_path, sub, result, datetime(2026, 11, 30, 6, 0, tzinfo=timezone.utc)
+    )
+    records = list(iter_raw(written.path))
+    assert len(records) == 1
+    body_bytes = records[0]["body"].encode("utf-8", "surrogateescape")
+    doc = load_payload(body_bytes)
+    points_df, tariffs_df = parse_static(doc, offer_id="offer-stat")
+    assert len(points_df) == 4
+    assert len(tariffs_df) == 4
+
+
+def test_load_payload_errors(tmp_path):
+    """Reject non-object JSON, invalid JSON, bad gzip, and unsupported types.
+
+    :param tmp_path: pytest temporary directory
+    :return: None
+    """
+    with pytest.raises(TypeError):
+        load_payload(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        load_payload(b"[1, 2, 3]")
+    with pytest.raises(ValueError):
+        load_payload(b"<xml/>")
+    bad_gz = tmp_path / "broken.json.gz"
+    bad_gz.write_bytes(b"not-gzip-data")
+    with pytest.raises(OSError):
+        load_payload(bad_gz)
+
+
+# ---------------------------------------------------------------------------
+# Fixture: stat_small.json
+# ---------------------------------------------------------------------------
+
+
+def test_parse_static_stat_small(caplog):
+    """Parse ``stat_small.json`` including site coordinate fallback and missing EVSE-ID.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "stat_small.json")
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_static"):
+        points_df, tariffs_df = parse_static(doc, offer_id="offer-small")
+
+    assert list(points_df.columns) == POINT_COLUMNS
+    assert list(tariffs_df.columns) == TARIFF_COLUMNS
+    assert len(points_df) == 4
+    assert len(tariffs_df) == 4
+    assert "modelBaseVersionG=3" in caplog.text
+    assert "profileVersionG=01-00-00" in caplog.text
+
+    by_id = points_df.set_index("refill_point_idg")
+    assert set(points_df["offer_id"]) == {"offer-small"}
+
+    # Point 1: AC 22 kW in Berlin
+    p1 = by_id.loc["a3000000-0000-4000-8000-000000000001"]
+    assert p1["site_idg"] == "a1000000-0000-4000-8000-000000000001"
+    assert p1["station_idg"] == "a2000000-0000-4000-8000-000000000001"
+    assert p1["refill_point_version"] == "1"
+    assert p1["evse_id"] == "DE*SYA*E1001*1"
+    assert p1["station_id_bnetza"] == "9900001"
+    assert p1["operator_id"] == "DE*SYA"
+    assert p1["latitude"] == pytest.approx(52.52008)
+    assert p1["longitude"] == pytest.approx(13.4049)
+    assert p1["postcode"] == "10115"
+    assert p1["max_power_kw"] == pytest.approx(22.0)
+    assert p1["connector_types"] == "iec62196T2"
+    assert p1["last_updated"] == pd.Timestamp("2026-11-30T05:00:00Z")
+
+    # Point 3: missing evseId (UUID in idG) is preserved with evse_id=None
+    p3 = by_id.loc["a3000000-0000-4000-8000-000000000003"]
+    assert p3["evse_id"] is None
+    assert p3["station_id_bnetza"] == "9900002"
+    assert p3["max_power_kw"] == pytest.approx(300.0)
+
+    # Point 4: station has no coordinates -> falls back to site coordinates
+    p4 = by_id.loc["a3000000-0000-4000-8000-000000000004"]
+    assert p4["evse_id"] == "DE*SYB*E2001*1"
+    assert p4["station_id_bnetza"] == "9900003"
+    assert p4["operator_id"] == "DE*SYB"
+    assert p4["latitude"] == pytest.approx(48.13743)
+    assert p4["longitude"] == pytest.approx(11.57549)
+    assert p4["postcode"] == "80331"
+    assert p4["max_power_kw"] == pytest.approx(11.0)
+
+    # Tariffs: 4 ad-hoc EUR kWh tariffs
+    t_by_point = tariffs_df.set_index("refill_point_idg")
+    assert t_by_point.loc["a3000000-0000-4000-8000-000000000001", "price_kwh"] == (
+        pytest.approx(0.45)
+    )
+    assert t_by_point.loc["a3000000-0000-4000-8000-000000000002", "price_kwh"] == (
+        pytest.approx(0.55)
+    )
+    assert t_by_point.loc["a3000000-0000-4000-8000-000000000003", "price_kwh"] == (
+        pytest.approx(0.59)
+    )
+    assert t_by_point.loc["a3000000-0000-4000-8000-000000000004", "price_kwh"] == (
+        pytest.approx(0.49)
+    )
+    assert list(tariffs_df["rate_policy"]) == ["adHoc"] * 4
+    assert list(tariffs_df["currency"]) == ["EUR"] * 4
+    assert list(tariffs_df["position"]) == [0, 0, 0, 0]
+    assert not tariffs_df["is_free"].any()
+
+
+# ---------------------------------------------------------------------------
+# Fixture: stat_tesla_like.json
+# ---------------------------------------------------------------------------
+
+
+def test_parse_static_tesla_like(caplog):
+    """Parse ``stat_tesla_like.json``: EVSE in idG, station tariffs, time windows.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "stat_tesla_like.json")
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_static"):
+        points_df, tariffs_df = parse_static(doc, offer_id="offer-tesla")
+
+    # Profile version 3.6 / 01-00-00G is logged and accepted without error.
+    assert "modelBaseVersionG=3.6" in caplog.text
+    assert "profileVersionG=01-00-00G" in caplog.text
+
+    assert len(points_df) == 3
+    expected_evses = ["DE*SYT*E0P16X1", "DE*SYT*E0P16X2", "DE*SYT*E0P16X3"]
+    assert list(points_df["refill_point_idg"]) == expected_evses
+    assert list(points_df["evse_id"]) == expected_evses
+    assert points_df["station_id_bnetza"].isna().all()
+    assert set(points_df["operator_id"]) == {"DE*SYT"}
+    assert set(points_df["max_power_kw"]) == {250.0}
+
+    # Station-level tariff with 2 time windows applies to all 3 charging points.
+    assert len(tariffs_df) == 6
+    assert (
+        tariffs_df[["refill_point_idg", "energy_rate_idg", "position"]]
+        .drop_duplicates()
+        .shape[0]
+        == 6
+    )
+    p1_tariffs = tariffs_df[tariffs_df["refill_point_idg"] == "DE*SYT*E0P16X1"]
+    assert list(p1_tariffs["position"]) == [0, 1]
+    assert list(p1_tariffs["price_kwh"]) == [pytest.approx(0.31), pytest.approx(0.51)]
+    assert list(p1_tariffs["valid_from_time"]) == [
+        "00:00:00+01:00",
+        "04:00:00+01:00",
+    ]
+    assert list(p1_tariffs["valid_to_time"]) == [
+        "04:00:00+01:00",
+        "23:59:59+01:00",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Fixture: stat_enbw_like.json
+# ---------------------------------------------------------------------------
+
+
+def test_parse_static_enbw_like():
+    """Parse ``stat_enbw_like.json``: numeric station ID, net->gross, duplicate idG.
+
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "stat_enbw_like.json")
+    points_df, tariffs_df = parse_static(doc, offer_id="offer-enbw")
+
+    assert len(points_df) == 2
+    by_id = points_df.set_index("refill_point_idg")
+
+    # EVSE-ID from idG, station_id_bnetza from numeric station operatorIdBNetzA.
+    dc = by_id.loc["DE*SYE*E915110*1"]
+    assert dc["evse_id"] == "DE*SYE*E915110*1"
+    assert dc["station_id_bnetza"] == "9900123"
+    assert dc["operator_id"] == "SXE"
+    assert dc["max_power_kw"] == pytest.approx(300.0)
+    assert dc["connector_types"] == "iec62196T2COMBO,chademo"
+
+    ac = by_id.loc["DE*SYE*E915110*2"]
+    assert ac["evse_id"] == "DE*SYE*E915110*2"
+    assert ac["station_id_bnetza"] == "9900123"
+    assert ac["max_power_kw"] == pytest.approx(22.0)
+    assert ac["connector_types"] == "iec62196T2"
+
+    # 2 identical tariff entries on DC point + 1 on AC point = 3 rows, all idG="adHoc".
+    assert len(tariffs_df) == 3
+    assert set(tariffs_df["energy_rate_idg"]) == {"adHoc"}
+    assert (
+        tariffs_df[["refill_point_idg", "energy_rate_idg", "position"]]
+        .drop_duplicates()
+        .shape[0]
+        == 3
+    )
+
+    dc_tariffs = tariffs_df[tariffs_df["refill_point_idg"] == "DE*SYE*E915110*1"]
+    assert list(dc_tariffs["position"]) == [0, 1]
+    assert list(dc_tariffs["price_kwh"]) == [pytest.approx(0.79), pytest.approx(0.79)]
+    assert list(dc_tariffs["price_kwh_raw"]) == [
+        pytest.approx(0.66386555),
+        pytest.approx(0.66386555),
+    ]
+    assert list(dc_tariffs["price_minute"]) == [
+        pytest.approx(0.24),
+        pytest.approx(0.24),
+    ]
+    assert list(dc_tariffs["price_minute_raw"]) == [
+        pytest.approx(0.20168067),
+        pytest.approx(0.20168067),
+    ]
+    assert list(dc_tariffs["tax_included"]) == [False, False]
+    assert list(dc_tariffs["tax_rate"]) == [pytest.approx(19.0), pytest.approx(19.0)]
+    assert list(dc_tariffs["from_minute"]) == [30, 30]
+    assert list(dc_tariffs["to_minute"]) == [0, 0]
+
+    ac_tariff = tariffs_df[tariffs_df["refill_point_idg"] == "DE*SYE*E915110*2"].iloc[0]
+    assert ac_tariff["position"] == 0
+    assert ac_tariff["price_kwh"] == pytest.approx(0.70)
+    assert ac_tariff["price_kwh_raw"] == pytest.approx(0.58823529)
+    assert ac_tariff["price_minute"] == pytest.approx(0.12)
+    assert ac_tariff["price_minute_raw"] == pytest.approx(0.100840336)
+    assert ac_tariff["from_minute"] == 120
+    assert ac_tariff["to_minute"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Edge cases & branches
+# ---------------------------------------------------------------------------
+
+
+def test_missing_coordinates_on_both_station_and_site():
+    """Keep points with missing coordinates on both station and site as NaN.
+
+    :return: None
+    """
+    doc = copy.deepcopy(load_payload(FIXTURES / "stat_small.json"))
+    site2 = doc["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][1]
+    del site2["locationReference"]["locAreaLocation"]["coordinatesForDisplay"]
+
+    points_df, _ = parse_static(doc, offer_id="offer-nocoords")
+    p4 = points_df.set_index("refill_point_idg").loc[
+        "a3000000-0000-4000-8000-000000000004"
+    ]
+    assert pd.isna(p4["latitude"])
+    assert pd.isna(p4["longitude"])
+    assert p4["postcode"] == "80331"
+
+
+def test_multiple_connectors_deduplicated_and_max_power():
+    """Deduplicate connector types in order and pick maximum socket power.
+
+    :return: None
+    """
+    point = {
+        "idG": "DE*TST*E1",
+        "connector": [
+            {"connectorType": {"value": "iec62196T2"}, "maxPowerAtSocket": 22000},
+            {
+                "connectorType": {"value": "iec62196T2COMBO"},
+                "maxPowerAtSocket": 150000,
+            },
+            {"connectorType": {"value": "iec62196T2"}, "maxPowerAtSocket": 11000},
+        ],
+    }
+    points_df, _ = parse_static(_wrap_point(point), offer_id="offer-conn")
+    row = points_df.iloc[0]
+    assert row["connector_types"] == "iec62196T2,iec62196T2COMBO"
+    assert row["max_power_kw"] == pytest.approx(150.0)
+
+
+def test_only_adhoc_tariffs_kept():
+    """Ignore contract, subscription, and missing ratePolicy tariffs.
+
+    :return: None
+    """
+    rates = [
+        {
+            "idG": "r-contract",
+            "ratePolicy": {"value": "contract"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [{"priceType": {"value": "pricePerKWh"}, "value": 0.39}],
+        },
+        {
+            "idG": "r-sub",
+            "ratePolicy": {"value": "subscription"},
+            "energyPrice": [{"priceType": {"value": "pricePerKWh"}, "value": 0.35}],
+        },
+        {
+            "idG": "r-missing",
+            "energyPrice": [{"priceType": {"value": "pricePerKWh"}, "value": 0.99}],
+        },
+        {
+            "idG": "r-adhoc",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [{"priceType": {"value": "pricePerKWh"}, "value": 0.59}],
+        },
+    ]
+    doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
+    _, tariffs_df = parse_static(doc, offer_id="offer-policy")
+    assert len(tariffs_df) == 1
+    assert tariffs_df.iloc[0]["energy_rate_idg"] == "r-adhoc"
+    assert tariffs_df.iloc[0]["rate_policy"] == "adHoc"
+    assert tariffs_df.iloc[0]["price_kwh"] == pytest.approx(0.59)
+
+
+def test_session_prices_and_free_tariff():
+    """Map ``basePrice``/``flatRate`` to ``price_session`` and ``free`` to zeros.
+
+    :return: None
+    """
+    rates = [
+        {
+            "idG": "r-base",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [
+                {
+                    "priceType": {"value": "basePrice"},
+                    "value": 1.0,
+                    "taxIncluded": False,
+                    "taxRate": 19,
+                }
+            ],
+        },
+        {
+            "idG": "r-flat",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [
+                {
+                    "priceType": {"value": "flatRate"},
+                    "value": 5.0,
+                    "taxIncluded": True,
+                }
+            ],
+        },
+        {
+            "idG": "r-free",
+            "ratePolicy": {"value": "adHoc"},
+            "energyPrice": [{"priceType": {"value": "free"}}],
+        },
+    ]
+    doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
+    _, tariffs_df = parse_static(doc, offer_id="offer-prices")
+    by_rate = tariffs_df.set_index("energy_rate_idg")
+
+    assert by_rate.loc["r-base", "price_session"] == pytest.approx(1.19)
+    assert by_rate.loc["r-base", "price_session_raw"] == pytest.approx(1.0)
+    assert bool(by_rate.loc["r-base", "is_free"]) is False
+
+    assert by_rate.loc["r-flat", "price_session"] == pytest.approx(5.0)
+    assert bool(by_rate.loc["r-flat", "is_free"]) is False
+
+    assert bool(by_rate.loc["r-free", "is_free"]) is True
+    assert by_rate.loc["r-free", "price_kwh"] == 0.0
+    assert by_rate.loc["r-free", "price_minute"] == 0.0
+    assert by_rate.loc["r-free", "price_session"] == 0.0
+
+
+def test_net_price_without_tax_rate_leaves_gross_none(caplog):
+    """Warn and leave gross price NaN when ``taxIncluded=False`` lacks ``taxRate``.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    rates = [
+        {
+            "idG": "r1",
+            "ratePolicy": {"value": "adHoc"},
+            "energyPrice": [
+                {
+                    "priceType": {"value": "pricePerKWh"},
+                    "value": 0.50,
+                    "taxIncluded": False,
+                }
+            ],
+        }
+    ]
+    doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        _, tariffs_df = parse_static(doc, offer_id="offer-notax")
+
+    assert "without taxRate" in caplog.text
+    assert pd.isna(tariffs_df.iloc[0]["price_kwh"])
+    assert tariffs_df.iloc[0]["price_kwh_raw"] == pytest.approx(0.50)
+    assert bool(tariffs_df.iloc[0]["tax_included"]) is False
+
+
+def test_non_numeric_station_operator_id_bnetza_ignored():
+    """Ignore non-numeric ``operatorIdBNetzA`` on the station object.
+
+    :return: None
+    """
+    station_extra = {
+        "externalIdentifier": [
+            {
+                "identifier": "ENB",
+                "typeOfIdentifier": {
+                    "value": "extendedG",
+                    "extendedValueG": "operatorIdBNetzA",
+                },
+            }
+        ]
+    }
+    doc = _wrap_point({"idG": "uuid-no-evse"}, station_extra=station_extra)
+    points_df, tariffs_df = parse_static(doc, offer_id="offer-min")
+    assert len(points_df) == 1
+    assert points_df.iloc[0]["station_id_bnetza"] is None
+    assert points_df.iloc[0]["evse_id"] is None
+    assert points_df.iloc[0]["operator_id"] is None
+    assert points_df.iloc[0]["postcode"] is None
+    assert points_df.iloc[0]["connector_types"] is None
+    assert pd.isna(points_df.iloc[0]["max_power_kw"])
+    assert pd.isna(points_df.iloc[0]["last_updated"])
+    assert tariffs_df.empty
+    assert list(tariffs_df.columns) == TARIFF_COLUMNS
+
+
+def test_empty_or_missing_root_and_message_container(caplog):
+    """Handle missing root gracefully and accept ``messageContainer`` wrapper.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        points_df, tariffs_df = parse_static({}, offer_id="offer-empty")
+    assert "No static payload root" in caplog.text
+    assert points_df.empty and list(points_df.columns) == POINT_COLUMNS
+    assert tariffs_df.empty and list(tariffs_df.columns) == TARIFF_COLUMNS
+
+    small = load_payload(FIXTURES / "stat_small.json")
+    wrapped = {"messageContainer": {"payload": [small["payload"]]}}
+    p_wrapped, t_wrapped = parse_static(wrapped, offer_id="offer-wrapped")
+    assert len(p_wrapped) == 4
+    assert len(t_wrapped) == 4
+
+    with pytest.raises(TypeError):
+        parse_static(json.dumps(small), offer_id="offer-bad")  # type: ignore[arg-type]
+
+
+def test_mixed_iso8601_timestamps_parsed_to_utc():
+    """Parse mixed fractional and whole-second ISO-8601 timestamps cleanly to UTC.
+
+    :return: None
+    """
+    doc = copy.deepcopy(load_payload(FIXTURES / "stat_small.json"))
+    station1 = doc["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]["energyInfrastructureStation"][0]
+    station1["refillPoint"][0]["aegiElectricChargingPoint"][
+        "lastUpdated"
+    ] = "2026-11-30T06:00:00.250+01:00"
+    station1["refillPoint"][1]["aegiElectricChargingPoint"][
+        "lastUpdated"
+    ] = "2026-11-30T05:00:00Z"
+
+    points_df, _ = parse_static(doc, offer_id="offer-ts")
+    by_id = points_df.set_index("refill_point_idg")
+    assert by_id.loc["a3000000-0000-4000-8000-000000000001", "last_updated"] == (
+        pd.Timestamp("2026-11-30T05:00:00.250Z")
+    )
+    assert by_id.loc["a3000000-0000-4000-8000-000000000002", "last_updated"] == (
+        pd.Timestamp("2026-11-30T05:00:00Z")
+    )
+
+
+def test_zero_price_empty_price_and_unknown_price_type(caplog):
+    """Handle zero kWh price, empty energyPrice list, and unknown priceType.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    rates = [
+        {
+            "idG": "r-zero",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [{"priceType": {"value": "pricePerKWh"}, "value": 0.0}],
+        },
+        {
+            "idG": "r-empty",
+            "ratePolicy": {"value": "adHoc"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [],
+        },
+        {
+            "idG": "r-unknown",
+            "ratePolicy": {"value": "adHoc"},
+            "energyPrice": [{"priceType": {"value": "parkingFee"}, "value": 2.0}],
+        },
+    ]
+    doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        _, tariffs_df = parse_static(doc, offer_id="offer-misc")
+
+    assert "Ignoring unsupported priceType='parkingFee'" in caplog.text
+    by_rate = tariffs_df.set_index("energy_rate_idg")
+    assert len(tariffs_df) == 2
+    assert bool(by_rate.loc["r-zero", "is_free"]) is True
+    assert by_rate.loc["r-zero", "price_kwh"] == 0.0
+    assert pd.isna(by_rate.loc["r-zero", "price_minute"])
+    assert bool(by_rate.loc["r-empty", "is_free"]) is False
+    assert pd.isna(by_rate.loc["r-empty", "price_kwh"])
+
+
+def test_point_adhoc_overrides_station_tariff_while_contract_inherits():
+    """Use point ad-hoc tariff when present, otherwise fall back to station ad-hoc.
+
+    :return: None
+    """
+    doc = copy.deepcopy(load_payload(FIXTURES / "stat_tesla_like.json"))
+    station = doc["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]["energyInfrastructureStation"][0]
+    # Point 1 overrides with its own ad-hoc tariff.
+    station["refillPoint"][0]["aegiElectricChargingPoint"]["electricEnergy"] = [
+        {
+            "energyRate": [
+                {
+                    "idG": "point-adhoc",
+                    "ratePolicy": {"value": "adHoc"},
+                    "applicableCurrency": ["EUR"],
+                    "energyPrice": [
+                        {"priceType": {"value": "pricePerKWh"}, "value": 0.44}
+                    ],
+                }
+            ]
+        }
+    ]
+    # Point 2 only declares a contract tariff -> still inherits station ad-hoc tariff.
+    station["refillPoint"][1]["aegiElectricChargingPoint"]["electricEnergy"] = [
+        {
+            "energyRate": [
+                {
+                    "idG": "point-contract",
+                    "ratePolicy": {"value": "contract"},
+                    "energyPrice": [
+                        {"priceType": {"value": "pricePerKWh"}, "value": 0.29}
+                    ],
+                }
+            ]
+        }
+    ]
+
+    _, tariffs_df = parse_static(doc, offer_id="offer-override")
+    p1 = tariffs_df[tariffs_df["refill_point_idg"] == "DE*SYT*E0P16X1"]
+    p2 = tariffs_df[tariffs_df["refill_point_idg"] == "DE*SYT*E0P16X2"]
+    assert len(p1) == 1
+    assert p1.iloc[0]["energy_rate_idg"] == "point-adhoc"
+    assert p1.iloc[0]["price_kwh"] == pytest.approx(0.44)
+    assert len(p2) == 2
+    assert set(p2["energy_rate_idg"]) == {"b4000000-0000-4000-8000-000000000001"}
