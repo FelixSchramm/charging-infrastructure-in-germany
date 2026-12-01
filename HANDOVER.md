@@ -1,5 +1,5 @@
 ---
-next_role: REVIEWER
+next_role: WORKER
 current_issue: 82
 current_pr: 120
 integration_branch: agents/afir
@@ -35,11 +35,11 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- #82 implements `merge_daily`, `write_daily` and `write_state` in `etl/afir/output.py`. PR #120 is open against `agents/afir` from `issue-82-afir-daily-writer` (`d417b59`). `uv run pytest` passed all 414 tests, including 27 writer tests. `uv run ruff check .` and `uv run black --check etl/afir` passed.
+- #82 implements `merge_daily`, `write_daily` and `write_state` in `etl/afir/output.py` (PR #120 on `issue-82-afir-daily-writer`, `d417b59`). `uv run pytest` (414 passed), `uv run ruff check .`, and `uv run black --check etl/afir` passed, and schemas/`merge_daily`/empty-and-populated state round-trips checked out, but review returned PR #120 for two blocking crash-recovery defects in `etl/afir/output.py:_replace_file` (affecting both `write_daily` and `write_state`): (1) publishing `target` before clearing stale entries exposes mixed old+new files (e.g. `['A', 'A', 'B']`) on crash or concurrent read, and (2) staging `.write-*/daily.parquet` (or `state.parquet`) inside the dataset root leaves unreadable/duplicate-causing Parquet files behind on abrupt termination (`SIGKILL`/`os._exit`) that persist across retries and are read by recursive `**/*.parquet` scans.
 
 ## Next step
 
-- `REVIEWER` takes #82 in PR #120 (`gh pr view 120`). Verify the daily join, full replacement on a rerun, and reloading the end state for the next day. Continue the relay from #83 after merging and closing #82.
+- `WORKER` reworks #82 on branch `issue-82-afir-daily-writer` (PR #120): fix `etl/afir/output.py:_replace_file` for both `write_daily` and `write_state` so partition replacement never exposes mixed old+new files and staging stays outside the dataset directory with safe orphan cleanup that does not disturb concurrent writers; add regression tests in `etl/afir/tests/test_output.py` for both crash scenarios; update `etl/afir/README.md` if staging behavior changes; re-run `uv run pytest`, `uv run ruff check .`, and `uv run black --check etl/afir`; push to `issue-82-afir-daily-writer` and hand back to `REVIEWER`.
 
 ## Open questions / decisions taken
 
