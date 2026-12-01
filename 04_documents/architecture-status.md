@@ -8,7 +8,7 @@ Tracks implementation progress of the target architecture described in
 **Update this file whenever a step below is completed.** That is what keeps it authoritative.
 Don't duplicate research results here — link to [open-questions.md](open-questions.md) instead.
 
-- **Last updated:** 2026-11-30
+- **Last updated:** 2026-12-01
 - **Overall status:** Interim step — parquet files moved from Git to R2 (flat object keys,
   overwrite on every run, see `etl/r2_storage.md`). The layered model is not started.
 
@@ -57,6 +57,7 @@ the write pattern matches [data-model.md](data-model.md).
 | `weather` | [ ] | [ ] | [ ] | |
 | `municipalities` | [ ] | [ ] | [ ] | |
 | `ev_stock` | [ ] | [ ] | [ ] | since 2026-11-30 one flat R2 object instead of Git |
+| `afir` | [ ] | [ ] | [ ] | on hal, not R2: `raw/` and `curated/` stay local, only serving files go to R2 `afir/` ([ADR deviation](adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi)); docs in place (#64), pipeline built in epic #60 |
 
 ## Phase 3 — App changes
 
