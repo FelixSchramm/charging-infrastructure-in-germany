@@ -6,7 +6,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from etl.afir.coverage import gaps
+from etl.afir.collector.client import FetchResult
+from etl.afir.collector.config import Subscription
+from etl.afir.collector.raw import append_raw, iter_raw
+from etl.afir.coverage import day_bounds_utc, gaps
 from etl.afir.events import EVENT_COLUMNS, STATE_COLUMNS, build_events
 from etl.afir.parser.parse_dynamic import parse_dynamic
 from etl.afir.parser.parse_static import load_payload, parse_static
@@ -30,7 +33,26 @@ def master_data():
 def sequence():
     """Parse the dynamic fixtures in their numbered arrival order."""
     paths = sorted((FIXTURES / "dyn_sequence").glob("*.json"))
-    return [parse_dynamic(load_payload(path), OFFER, FETCHED_AT) for path in paths]
+    packages = []
+    for path in paths:
+        doc = load_payload(path)
+        exchange = doc["messageContainer"]["exchangeInformation"]
+        fetched_at = pd.Timestamp(
+            exchange["dynamicInformation"]["messageGenerationTimestamp"]
+        ) + pd.Timedelta(seconds=1)
+        packages.append(parse_dynamic(doc, OFFER, fetched_at))
+    return packages
+
+
+def _reset_at(gap_start: pd.Timestamp) -> pd.DataFrame:
+    """Return a cursor-reset marker for the fixture's dynamic offer.
+
+    :param gap_start: UTC time of the reset
+    :return: gap table with one cursor reset
+    """
+    return pd.DataFrame(
+        [{"offer_id": OFFER, "gap_start": gap_start, "gap_end": gap_start}]
+    )
 
 
 def test_snapshot_seeds_the_state_and_applies_price_override(master_data, sequence):
@@ -88,6 +110,49 @@ def test_duplicate_packages_cannot_undo_newer_updates(master_data, sequence):
     ]
 
 
+@pytest.mark.parametrize("split_days", [False, True])
+@pytest.mark.parametrize("provider_timestamps", [False, True])
+def test_repeated_payload_cannot_undo_a_newer_delta(
+    master_data, sequence, tmp_path, split_days, provider_timestamps
+):
+    """Replays preserve the newer status even with a different receipt time."""
+    doc = load_payload(FIXTURES / "dyn_sequence" / "02_delta.json")
+    if not provider_timestamps:
+        publication = doc["messageContainer"]["payload"][0][
+            "aegiEnergyInfrastructureStatusPublication"
+        ]
+        site = publication["energyInfrastructureSiteStatus"][0]
+        station = site["energyInfrastructureStationStatus"][0]
+        point = station["refillPointStatus"][0]["aegiElectricChargingPointStatus"]
+        publication.pop("publicationTime")
+        station.pop("lastUpdated")
+        point.pop("lastUpdated")
+
+    first = parse_dynamic(doc, OFFER, pd.Timestamp("2026-11-30 22:44:21Z"))
+    packages = [sequence[0], first, sequence[3]]
+    day_start, _ = day_bounds_utc("2026-12-01")
+    replay_at = (
+        day_start + pd.Timedelta(minutes=2)
+        if split_days
+        else pd.Timestamp("2026-11-30 22:45:00Z")
+    )
+    replay = parse_dynamic(doc, OFFER, replay_at)
+    expected_events, expected_carry = build_events(packages, *master_data, None)
+
+    if split_days:
+        state_path = tmp_path / "carry.parquet"
+        expected_carry.to_parquet(state_path)
+        events, carry = build_events(
+            [replay], *master_data, pd.read_parquet(state_path)
+        )
+        assert events.empty
+    else:
+        events, carry = build_events([*packages, replay], *master_data, None)
+        pd.testing.assert_frame_equal(events, expected_events)
+    pd.testing.assert_frame_equal(carry, expected_carry)
+    assert carry.set_index("refill_point_idg").loc[POINT_4, "raw_status"] == "available"
+
+
 def test_timestamps_do_not_reorder_packages(master_data, sequence):
     """Even decreasing observed and publication times leave raw order intact."""
     earlier_rows, earlier_meta = sequence[2]
@@ -129,6 +194,7 @@ def test_only_the_selected_tariff_changes_prices(master_data, sequence):
     rates = pd.concat([rates, other_tariff], ignore_index=True)
     _, carry_in = build_events(sequence[:1], sites, rates, None)
     price_rows, info = sequence[4]
+    info = dict(info, payload_hash=None)
     minute = price_rows.assign(price_kwh=float("nan"), price_minute=0.2)
     unrelated = price_rows.assign(energy_rate_idg="other", price_kwh=9.0)
     rows = pd.concat([price_rows, minute, unrelated], ignore_index=True).assign(
@@ -145,6 +211,38 @@ def test_only_the_selected_tariff_changes_prices(master_data, sequence):
     assert events["currency"].tolist() == ["CHF"]
     assert events["price_kwh"].tolist() == [0.62]
     assert events["price_minute"].isna().all()
+
+
+def test_price_update_matches_tariff_id_regardless_of_static_row_order(
+    master_data, sequence
+):
+    """A different first ad-hoc tariff cannot mask a referenced price update."""
+    sites, rates = master_data
+    another_tariff = rates.query("refill_point_idg == @POINT_2").assign(
+        energy_rate_idg="other"
+    )
+    rates = pd.concat([another_tariff, rates], ignore_index=True)
+    events, carry = build_events([sequence[0], sequence[4]], sites, rates, None)
+
+    assert events.query("refill_point_idg == @POINT_2")["price_kwh"].tolist() == [
+        0.57,
+        0.62,
+    ]
+    assert carry.set_index("refill_point_idg").loc[POINT_2, "price_kwh"] == 0.62
+
+
+def test_delta_seeds_the_price_on_first_master_data_match(master_data, sequence):
+    """A point carried from a day without its master data gets the known price."""
+    sites, rates = master_data
+    _, carry_in = build_events(
+        sequence[:1], sites.query("refill_point_idg != @POINT_1"), rates, None
+    )
+    assert pd.isna(carry_in.set_index("refill_point_idg").loc[POINT_1, "price_kwh"])
+
+    events, carry = build_events(sequence[1:2], sites, rates, carry_in)
+
+    assert events.query("refill_point_idg == @POINT_1")["price_kwh"].tolist() == [0.45]
+    assert carry.set_index("refill_point_idg").loc[POINT_1, "price_kwh"] == 0.45
 
 
 def test_distinct_static_windows_leave_the_varying_price_unknown():
@@ -201,7 +299,10 @@ def test_gap_invalidates_only_its_offer_until_a_snapshot(master_data, sequence):
 
     delta_rows, _ = sequence[2]
     recovery_time = pd.Timestamp("2026-11-30 22:50:00Z")
-    recovery = (delta_rows, dict(snap_info, publication_time=recovery_time))
+    recovery = (
+        delta_rows,
+        dict(snap_info, publication_time=recovery_time, fetched_at=recovery_time),
+    )
     events, carry = build_events(
         [*packages, recovery], *master_data, None, gaps=gaps_df
     )
@@ -228,22 +329,64 @@ def test_gap_invalidates_only_its_offer_until_a_snapshot(master_data, sequence):
     assert carry.query("offer_id == 'other'")["valid"].all()
 
 
-def test_gap_uses_arrival_time_for_a_repeated_snapshot(master_data, sequence):
-    """A late snapshot from a new chain can have the same provider timestamps."""
-    rows, info = sequence[0]
+def test_gap_uses_receipt_time_from_raw_storage(master_data, tmp_path):
+    """A repeated snapshot received after a reset can restore the chain."""
     gap_start = pd.Timestamp("2026-11-30 22:35:00Z")
     resumed_at = pd.Timestamp("2026-11-30 22:40:00Z")
-    gaps_df = pd.DataFrame(
-        [{"offer_id": OFFER, "gap_start": gap_start, "gap_end": gap_start}]
+    sub = Subscription(
+        offer_id=OFFER, subscription_id="202", kind="dyn", operator="Test"
     )
-    packages = [sequence[0], (rows, dict(info, fetched_at=resumed_at.isoformat()))]
-    events, carry = build_events(packages, *master_data, None, gaps=gaps_df)
+    result = FetchResult(
+        outcome="data",
+        body=(FIXTURES / "dyn_sequence" / "00_snapshot.json").read_bytes(),
+    )
+    append_raw(tmp_path, sub, result, pd.Timestamp("2026-11-30 22:32:00Z"))
+    written = append_raw(tmp_path, sub, result, resumed_at)
+    packages = (
+        parse_dynamic(
+            load_payload(record["body"].encode("utf-8")),
+            OFFER,
+            pd.Timestamp(record["fetched_at"]),
+        )
+        for record in iter_raw(written.path)
+    )
+    events, carry = build_events(
+        packages, *master_data, None, gaps=_reset_at(gap_start)
+    )
 
     assert (
         events["source"].tolist() == ["snapshot"] * 4 + ["gap"] * 4 + ["snapshot"] * 4
     )
     assert events["ts"].tail(4).tolist() == [resumed_at] * 4
     assert carry["valid"].all()
+
+
+def test_recovery_snapshot_restores_static_price(master_data, sequence):
+    """A snapshot without a rate update restores the price from static data."""
+    rows = (
+        sequence[0][0]
+        .query("refill_point_idg == @POINT_2")
+        .assign(energy_rate_idg=None, price_kwh=float("nan"))
+    )
+    gap_start = pd.Timestamp("2026-12-01 00:01:00Z")
+    recovery = (
+        rows,
+        {"exchange_kind": "snapshot", "fetched_at": FETCHED_AT.replace(minute=2)},
+    )
+    events, carry = build_events(
+        [sequence[0], sequence[4], recovery],
+        *master_data,
+        None,
+        gaps=_reset_at(gap_start),
+    )
+
+    assert events.query("refill_point_idg == @POINT_2")["price_kwh"].tolist() == [
+        0.57,
+        0.62,
+        0.62,
+        0.55,
+    ]
+    assert carry.set_index("refill_point_idg").loc[POINT_2, "valid"]
 
 
 def test_stale_delta_after_a_gap_cannot_predate_the_invalidation(master_data, sequence):
@@ -258,6 +401,65 @@ def test_stale_delta_after_a_gap_cannot_predate_the_invalidation(master_data, se
     events, carry = build_events(packages, *master_data, None, gaps=gaps_df)
 
     assert events.query("source == 'delta'")["ts"].tolist() == [fetched_at] * 2
+    assert not carry["valid"].any()
+
+
+def test_gap_start_survives_berlin_midnight(master_data, sequence, tmp_path):
+    """Splitting the stream at midnight preserves a stale delta's event time."""
+    day_start, _ = day_bounds_utc("2026-12-01")
+    gap_start = pd.Timestamp(day_start - pd.Timedelta(minutes=1))
+    fetched_at = pd.Timestamp(day_start + pd.Timedelta(minutes=2))
+    rows, info = sequence[1]
+    late = (rows, dict(info, fetched_at=fetched_at))
+    gaps_df = _reset_at(gap_start)
+    _, carry_in = build_events(sequence[:1], *master_data, None, gaps=gaps_df)
+    state_path = tmp_path / "carry.parquet"
+    carry_in.to_parquet(state_path)
+
+    events, carry = build_events([late], *master_data, pd.read_parquet(state_path))
+    uninterrupted, _ = build_events(
+        [sequence[0], late], *master_data, None, gaps=gaps_df
+    )
+
+    assert events["ts"].tolist() == [fetched_at] * 2
+    pd.testing.assert_frame_equal(
+        events, uninterrupted.query("source == 'delta'").reset_index(drop=True)
+    )
+    assert not carry["valid"].any()
+
+
+@pytest.mark.parametrize("carry_over", [False, True])
+def test_gap_covers_all_points_in_referenced_static_table(
+    master_data, sequence, carry_over
+):
+    """Invalidate the referenced table, even when only one point was observed."""
+    sites, rates = master_data
+    other_sites, other_rates = parse_static(
+        load_payload(FIXTURES / "stat_tesla_like.json"), "static"
+    )
+    sites = pd.concat([sites, other_sites], ignore_index=True)
+    rates = pd.concat([rates, other_rates], ignore_index=True)
+    packages = sequence[2:3]
+    carry_in = None
+    gap_start = pd.Timestamp("2026-11-30 22:50:00Z")
+    if carry_over:
+        _, carry_in = build_events(packages, sites, rates, None)
+        packages = []
+        gap_start = pd.Timestamp("2026-12-01 00:50:00Z")
+
+    events, carry = build_events(
+        packages, sites, rates, carry_in, gaps=_reset_at(gap_start)
+    )
+
+    gap_events = events.query("source == 'gap'")
+    assert sorted(gap_events["refill_point_idg"]) == [
+        POINT_1,
+        POINT_2,
+        POINT_3,
+        POINT_4,
+    ]
+    assert gap_events["offer_id"].tolist() == [OFFER] * 4
+    assert gap_events["ts"].tolist() == [gap_start] * 4
     assert not carry["valid"].any()
 
 
@@ -282,6 +484,18 @@ def test_trailing_gap_covers_unobserved_points_with_known_offer(master_data, seq
     assert not carry["valid"].any()
 
 
+def test_quiet_day_preserves_carry_with_missing_static_point(master_data, sequence):
+    """A missing static row cannot erase an untouched point's identifier."""
+    sites, rates = master_data
+    _, carry_in = build_events(sequence[:1], sites, rates, None)
+    events, carry = build_events(
+        [], sites.query("refill_point_idg != @POINT_1"), rates, carry_in
+    )
+
+    assert events.empty
+    pd.testing.assert_frame_equal(carry, carry_in)
+
+
 def test_delta_before_first_snapshot_is_applied_but_invalid(master_data, sequence):
     """A delta changes the included points without establishing a valid chain."""
     delta_rows, delta_info = sequence[2]
@@ -302,7 +516,10 @@ def test_delta_before_first_snapshot_is_applied_but_invalid(master_data, sequenc
 def test_raw_status_change_within_same_class_only_updates_carry(master_data, sequence):
     """A different raw status within a class leaves the event stream unchanged."""
     rows, info = sequence[1]
-    raw_only = (rows.iloc[:1].assign(raw_status="reserved"), info)
+    raw_only = (
+        rows.iloc[:1].assign(raw_status="reserved"),
+        dict(info, payload_hash=None),
+    )
     events, carry = build_events([*sequence[:2], raw_only], *master_data, None)
 
     assert "reserved" not in events["raw_status"].tolist()
