@@ -28,12 +28,26 @@ Outcome = Literal["data", "not_modified", "empty", "unavailable", "error"]
 class Cursor:
     """Pointer to the last package already stored for a subscription.
 
-    :param last_modified: ``Last-Modified`` header of that package (HTTP date)
+    The ETag is the primary pointer (several deltas can share one
+    ``Last-Modified`` second); ``last_modified`` is the fallback for providers
+    without ETag. At least one of the two must be set.
+
+    :param last_modified: ``Last-Modified`` header of that package (HTTP date),
+        ``None`` if the API sent none
     :param etag: ``ETag`` header of that package, ``None`` if the API sent none
+    :raises ValueError: if both are empty, such a cursor points nowhere
     """
 
-    last_modified: str
+    last_modified: str | None = None
     etag: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a cursor without any pointer.
+
+        :raises ValueError: if ``last_modified`` and ``etag`` are both empty
+        """
+        if not self.last_modified and not self.etag:
+            raise ValueError("a cursor needs a last_modified or an etag")
 
 
 @dataclass(frozen=True)
@@ -74,7 +88,8 @@ def _request_headers(cursor: Cursor | None) -> dict[str, str]:
     if cursor is None:
         headers["If-Modified-Since"] = FIRST_FETCH_MODIFIED_SINCE
         return headers
-    headers["If-Modified-Since"] = cursor.last_modified
+    if cursor.last_modified:
+        headers["If-Modified-Since"] = cursor.last_modified
     if cursor.etag:
         headers["If-None-Match"] = cursor.etag
     return headers

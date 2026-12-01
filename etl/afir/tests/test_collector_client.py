@@ -226,3 +226,18 @@ def test_cursor_without_etag_sends_only_if_modified_since() -> None:
         "Accept-Encoding": "gzip",
         "If-Modified-Since": LAST_MODIFIED,
     }
+
+
+def test_cursor_with_etag_only_sends_only_if_none_match() -> None:
+    _, get = _fetch(_response(304, content_type=None, body=b""), Cursor(etag=ETAG))
+
+    assert get.call_args.kwargs["headers"] == {
+        "Accept-Encoding": "gzip",
+        "If-None-Match": ETAG,
+    }
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+def test_cursor_without_any_pointer_is_rejected(empty: str | None) -> None:
+    with pytest.raises(ValueError, match="last_modified or an etag"):
+        Cursor(last_modified=empty, etag=empty)
