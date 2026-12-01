@@ -12,7 +12,8 @@ while streaming raw packages from ``raw/afir/`` so memory stays bounded on a
 Raspberry Pi:
 
 1. Read and parse the latest static package per static offer up to the end of
-   the Berlin day (#75).
+   the Berlin day (#75), carrying forward offers without a static package on
+   that day from the latest previous ``afir_sites`` snapshot (#85).
 2. Load the fetch log for the Berlin day and compute per-offer alive minutes
    and delta-chain gaps (#78).
 3. Load the previous Berlin day's end state from ``state/afir_state/`` as
@@ -21,9 +22,9 @@ Raspberry Pi:
    reconstruct events and end state (#77), stream events into
    ``curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet``, and
    compute daily minutes, occupancy, and prices (#79-#81).
-5. Write ``curated/afir_events/``, ``curated/afir_daily/`` and
-   ``state/afir_state/`` (#82), then advance ``state/last_built_day`` only
-   after every output has been written.
+5. Write ``curated/afir_events/``, ``curated/afir_daily/``,
+   ``curated/afir_sites/`` (#85), and ``state/afir_state/`` (#82), then
+   advance ``state/last_built_day`` only after every output has been written.
 """
 
 from __future__ import annotations
@@ -57,12 +58,15 @@ from etl.afir.coverage import (
 from etl.afir.daily import state_minutes
 from etl.afir.events import build_events
 from etl.afir.output import (
+    _SITES_FILE,
     DAILY_SCHEMA,
+    SITES_SCHEMA,
     STATE_SCHEMA,
     _fsync_dir,
     _staging_dir,
     merge_daily,
     write_daily,
+    write_sites,
     write_state,
 )
 from etl.afir.parser.parse_dynamic import parse_dynamic
@@ -92,6 +96,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SNAPSHOT_DATE_RE = re.compile(r"^snapshot_date=(\d{4}-\d{2}-\d{2})$")
 _HOUR_FILE_RE = re.compile(r"^(\d{2})Z\.jsonl\.gz$")
 _CARRY_ATTR = "afir_events"
 
@@ -128,6 +133,7 @@ class DaySummary:
     :param events_path: written ``afir_events`` Parquet file path
     :param daily_path: written ``afir_daily`` Parquet file path
     :param state_path: written ``afir_state`` Parquet file path
+    :param sites_path: written ``afir_sites`` Parquet file path
     """
 
     day: date
@@ -141,6 +147,7 @@ class DaySummary:
     events_path: Path
     daily_path: Path
     state_path: Path
+    sites_path: Path
 
 
 @dataclass
@@ -244,7 +251,7 @@ def _iter_hour_files_desc(day_dir: Path) -> list[tuple[int, Path]]:
 
 def _find_latest_static_payload(
     offer_dir: Path, end_utc: datetime
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any], pd.Timestamp] | None:
     """Find the newest decodable static JSON payload before ``end_utc``.
 
     Scans ``date=<UTC>`` and ``<HH>Z.jsonl.gz`` files newest-first so older
@@ -252,7 +259,8 @@ def _find_latest_static_payload(
 
     :param offer_dir: ``raw/afir/stat/offer_id=<offer_id>`` directory
     :param end_utc: exclusive UTC end of the Berlin day
-    :return: decoded DATEX II static payload dict, or ``None`` if none found
+    :return: ``(payload, arrived_at)`` of the newest decodable static package,
+        or ``None`` if none found
     """
     end_ts = pd.Timestamp(end_utc)
     end_utc_date = end_utc.date()
@@ -267,45 +275,118 @@ def _find_latest_static_payload(
             )
             if hour_start >= end_utc:
                 continue
-            latest_payload: dict[str, Any] | None = None
+            latest: tuple[dict[str, Any], pd.Timestamp] | None = None
             for record in iter_raw(path):
                 arrived_at = _record_timestamp(record, path)
                 if arrived_at is None or arrived_at >= end_ts:
                     continue
                 payload = _decode_raw_payload(record, path)
                 if payload is not None:
-                    latest_payload = payload
-            if latest_payload is not None:
-                return latest_payload
+                    latest = (payload, arrived_at)
+            if latest is not None:
+                return latest
+    return None
+
+
+def _load_previous_sites(data_dir: Path, day: date) -> pd.DataFrame | None:
+    """Load the latest ``afir_sites`` snapshot strictly before ``day``.
+
+    Only partitions with ``snapshot_date < day`` are considered so re-runs are
+    idempotent and backfills never leak newer snapshots into earlier days.
+
+    :param data_dir: pipeline data directory
+    :param day: current ``Europe/Berlin`` calendar day
+    :return: previous snapshot DataFrame with :data:`SITES_SCHEMA` columns, or
+        ``None`` if no earlier snapshot exists
+    """
+    sites_root = data_dir / "curated" / "afir_sites"
+    if not sites_root.is_dir() or sites_root.is_symlink():
+        return None
+
+    candidates: list[tuple[date, Path]] = []
+    with os.scandir(sites_root) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            match = _SNAPSHOT_DATE_RE.fullmatch(entry.name)
+            if match is None:
+                continue
+            try:
+                snap_day = date.fromisoformat(match.group(1))
+            except ValueError:
+                continue
+            if snap_day < day:
+                candidates.append((snap_day, Path(entry.path)))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, snap_dir in candidates:
+        sites_file = snap_dir / _SITES_FILE
+        if sites_file.is_file() and not sites_file.is_symlink():
+            return pd.read_parquet(sites_file)[SITES_SCHEMA.names]
     return None
 
 
 def _load_static_master_data(
-    data_dir: Path, end_utc: datetime
+    data_dir: Path,
+    start_utc: datetime,
+    end_utc: datetime,
+    prev_sites: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the latest static points and ad-hoc tariffs across all static offers.
 
+    Uses the newest static raw package received during ``[start_utc, end_utc)``
+    per offer. When an offer has no new static package on the current day, its
+    charging-point rows are carried forward from ``prev_sites`` if available
+    (while raw tariffs from an earlier day are still loaded for
+    :func:`build_events`), or parsed from the newest raw package before
+    ``end_utc`` when no earlier snapshot exists for that offer.
+
     :param data_dir: pipeline data directory
+    :param start_utc: inclusive UTC start of the Berlin day
     :param end_utc: exclusive UTC end of the Berlin day
+    :param prev_sites: previous ``afir_sites`` snapshot strictly before the
+        current day, or ``None``
     :return: ``(sites_df, rates_df)`` combined across all static offers
     """
+    start_ts = pd.Timestamp(start_utc)
     stat_root = data_dir / RAW_DIR / "stat"
+    prev_by_offer: dict[str, pd.DataFrame] = {}
+    if prev_sites is not None and not prev_sites.empty:
+        for offer_id, group in prev_sites.groupby("offer_id", sort=False):
+            prev_by_offer[str(offer_id)] = group
+
     point_frames: list[pd.DataFrame] = []
     tariff_frames: list[pd.DataFrame] = []
+    handled_offers: set[str] = set()
 
     for offer_dir in _iter_offer_dirs(stat_root):
         offer_id = offer_dir.name.removeprefix("offer_id=")
-        payload = _find_latest_static_payload(offer_dir, end_utc)
-        if payload is None:
+        found = _find_latest_static_payload(offer_dir, end_utc)
+        if found is None:
             continue
+        payload, arrived_at = found
         sites, rates = parse_static(payload, offer_id)
-        if not sites.empty:
-            point_frames.append(sites)
         if not rates.empty:
             tariff_frames.append(rates)
 
+        handled_offers.add(offer_id)
+        if arrived_at >= start_ts or offer_id not in prev_by_offer:
+            if not sites.empty:
+                point_frames.append(sites)
+        else:
+            point_frames.append(prev_by_offer[offer_id])
+
+    for offer_id, group in prev_by_offer.items():
+        if offer_id not in handled_offers:
+            point_frames.append(group)
+
     sites_df = (
-        pd.concat(point_frames, ignore_index=True)
+        pd.concat(point_frames, ignore_index=True).sort_values(
+            ["offer_id", "refill_point_idg"],
+            kind="mergesort",
+            na_position="last",
+            ignore_index=True,
+        )[SITES_SCHEMA.names]
         if point_frames
         else _empty_points_df()
     )
@@ -553,7 +634,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
 
     Processes dynamic offers one by one while streaming raw packages and event
     row groups to disk, then publishes ``afir_events``, ``afir_daily``,
-    ``afir_state``, and finally ``state/last_built_day``.
+    ``afir_state``, ``afir_sites``, and finally ``state/last_built_day``.
 
     :param day: ``Europe/Berlin`` calendar day (``date`` or ISO ``YYYY-MM-DD``)
     :param data_dir: private pipeline data directory (``AFIR_DATA_DIR``)
@@ -571,7 +652,10 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     assert start_utc.astimezone(BERLIN_TZ).date() == partition_day
 
     max_age_min = load_config().cursor_max_age_min
-    sites_df, rates_df = _load_static_master_data(base_dir, end_utc)
+    prev_sites = _load_previous_sites(base_dir, partition_day)
+    sites_df, rates_df = _load_static_master_data(
+        base_dir, start_utc, end_utc, prev_sites
+    )
     fetchlog = load_fetchlog(base_dir, partition_day)
     alive_df = alive_minutes(fetchlog, partition_day)
     gaps_df = gaps(fetchlog, partition_day, cursor_max_age_min=max_age_min)
@@ -679,6 +763,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
 
     daily_path = write_daily(all_daily, base_dir, partition_day)
     state_path = write_state(all_carry_out, base_dir, partition_day)
+    sites_path = write_sites(sites_df, base_dir, partition_day)
     _write_last_built_day(base_dir, partition_day)
 
     mean_coverage = (
@@ -697,13 +782,15 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
         events_path=events_target,
         daily_path=daily_path,
         state_path=state_path,
+        sites_path=sites_path,
     )
     coverage_text = f"{mean_coverage:.2f}%" if mean_coverage is not None else "n/a"
     logger.info(
-        "Built AFIR day %s: evse=%d packages=%d (snapshots=%d, deltas=%d) "
+        "Built AFIR day %s: evse=%d sites=%d packages=%d (snapshots=%d, deltas=%d) "
         "events=%d mean_coverage=%s duration=%.2fs",
         partition_day.isoformat(),
         summary.evse_count,
+        len(sites_df),
         summary.packages_total,
         summary.snapshots,
         summary.deltas,
