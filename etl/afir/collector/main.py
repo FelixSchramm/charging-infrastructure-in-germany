@@ -224,8 +224,8 @@ def _low_disk_error(config: CollectorConfig) -> str | None:
     :return: short error string for the fetch log when space is too low,
         otherwise ``None``
     """
-    target = _disk_usage_target(config.data_dir)
     try:
+        target = _disk_usage_target(config.data_dir)
         free_bytes = shutil.disk_usage(target).free
     except OSError as exc:
         logger.warning(

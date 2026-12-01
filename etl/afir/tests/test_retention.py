@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
 import subprocess
@@ -22,6 +23,11 @@ from etl.afir.retention import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+_SAMPLE_LOG_BYTES = b"sample-payload"
+_SAMPLE_RAW_GZ = gzip.compress(
+    b'{"fetched_at":"2026-11-01T08:00:00.000+00:00","body":"{}"}\n',
+    mtime=0,
+)
 
 
 def _write_last_built_day(data_dir: Path, value: str) -> Path:
@@ -57,6 +63,7 @@ def _make_raw_day(
     if kind == "fetchlog":
         day_dir = data_dir / "raw" / "afir" / "fetchlog" / f"date={utc_day}"
         default_name = "08Z.jsonl"
+        default_bytes = _SAMPLE_LOG_BYTES
     else:
         assert offer_id is not None
         day_dir = (
@@ -68,9 +75,10 @@ def _make_raw_day(
             / f"date={utc_day}"
         )
         default_name = "08Z.jsonl.gz"
+        default_bytes = _SAMPLE_RAW_GZ
 
     day_dir.mkdir(parents=True, exist_ok=True)
-    to_write = {default_name: b"sample-payload"} if files is None else files
+    to_write = {default_name: default_bytes} if files is None else files
     for name, content in to_write.items():
         (day_dir / name).write_bytes(content)
     return day_dir
@@ -124,7 +132,7 @@ def test_cleanup_deletes_old_built_days_and_keeps_recent(tmp_path: Path) -> None
     assert result.cutoff_utc_day == date(2026, 12, 1)
     assert set(result.deleted) == {old_dyn, old_log, old_stat}
     assert result.kept == 4
-    assert result.bytes_freed == 3 * len(b"sample-payload")
+    assert result.bytes_freed == 2 * len(_SAMPLE_RAW_GZ) + len(_SAMPLE_LOG_BYTES)
 
     assert not old_dyn.exists()
     assert not old_log.exists()
@@ -260,6 +268,46 @@ def test_cleanup_preserves_latest_built_static_when_newer_static_is_unbuilt(
     assert stat_unbuilt.exists()
 
 
+def test_cleanup_skips_corrupt_or_empty_static_file_when_protecting_baseline(
+    tmp_path: Path,
+) -> None:
+    """Verify empty or corrupt static files do not displace an older valid snapshot.
+
+    :param tmp_path: temporary directory provided by pytest
+    :return: ``None``
+    """
+    now = datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc)
+    _write_last_built_day(tmp_path, "2026-12-14")
+
+    stat_valid = _make_raw_day(tmp_path, "stat", "2026-10-01", offer_id="offer-a")
+    stat_zero = _make_raw_day(
+        tmp_path, "stat", "2026-10-02", offer_id="offer-a", files={"08Z.jsonl.gz": b""}
+    )
+    stat_corrupt = _make_raw_day(
+        tmp_path,
+        "stat",
+        "2026-10-03",
+        offer_id="offer-a",
+        files={"08Z.jsonl.gz": b"\x1f\x8btruncated"},
+    )
+    stat_empty_body = _make_raw_day(
+        tmp_path,
+        "stat",
+        "2026-10-04",
+        offer_id="offer-a",
+        files={"08Z.jsonl.gz": gzip.compress(b'{"body": ""}\n', mtime=0)},
+    )
+
+    result = cleanup_raw(tmp_path, retention_days=14, now=now)
+
+    assert set(result.deleted) == {stat_zero, stat_corrupt, stat_empty_body}
+    assert result.kept == 1
+    assert stat_valid.exists()
+    assert not stat_zero.exists()
+    assert not stat_corrupt.exists()
+    assert not stat_empty_body.exists()
+
+
 def test_dry_run_reports_deletions_without_removing_files(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -379,6 +427,27 @@ def test_read_last_built_day_handles_directory_path(tmp_path: Path) -> None:
     """
     (tmp_path / LAST_BUILT_DAY_FILE).mkdir(parents=True)
     assert read_last_built_day(tmp_path) is None
+
+
+def test_read_last_built_day_handles_invalid_utf8(tmp_path: Path) -> None:
+    """Verify non-UTF-8 bytes in ``state/last_built_day`` fail closed.
+
+    :param tmp_path: temporary directory provided by pytest
+    :return: ``None``
+    """
+    marker = tmp_path / LAST_BUILT_DAY_FILE
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"\xff\xfe")
+    old_dyn = _make_raw_day(tmp_path, "dyn", "2026-10-01", offer_id="offer-a")
+
+    assert read_last_built_day(tmp_path) is None
+    result = cleanup_raw(
+        tmp_path,
+        retention_days=14,
+        now=datetime(2026, 12, 15, 4, 0, 0, tzinfo=timezone.utc),
+    )
+    assert result.deleted == ()
+    assert old_dyn.exists()
 
 
 def test_cli_dry_run_and_invalid_env(

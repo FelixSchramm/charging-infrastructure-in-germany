@@ -27,7 +27,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError
-from etl.afir.collector.raw import RAW_DIR
+from etl.afir.collector.raw import RAW_DIR, iter_raw
 
 __all__ = [
     "BERLIN_TZ",
@@ -144,15 +144,15 @@ def read_last_built_day(data_dir: Path | str) -> date | None:
     :return: parsed calendar date, or ``None`` if absent or invalid
     """
     path = Path(data_dir) / LAST_BUILT_DAY_FILE
-    if not path.exists():
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
         logger.info(
             "State marker %s does not exist; skipping raw retention",
             path,
         )
         return None
-    try:
-        raw = path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         logger.warning(
             "Cannot read %s (%s); skipping raw retention",
             path,
@@ -190,18 +190,19 @@ def _iter_date_dirs(parent: Path) -> list[tuple[date, Path]]:
     if not parent.is_dir() or parent.is_symlink():
         return []
     found: list[tuple[date, Path]] = []
-    for entry in os.scandir(parent):
-        if not entry.is_dir(follow_symlinks=False):
-            continue
-        match = _DATE_DIR_RE.fullmatch(entry.name)
-        if match is None:
-            continue
-        try:
-            utc_day = date.fromisoformat(match.group(1))
-        except ValueError:
-            logger.warning("Ignoring invalid date directory %s", entry.path)
-            continue
-        found.append((utc_day, Path(entry.path)))
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            match = _DATE_DIR_RE.fullmatch(entry.name)
+            if match is None:
+                continue
+            try:
+                utc_day = date.fromisoformat(match.group(1))
+            except ValueError:
+                logger.warning("Ignoring invalid date directory %s", entry.path)
+                continue
+            found.append((utc_day, Path(entry.path)))
     found.sort(key=lambda item: item[0])
     return found
 
@@ -214,24 +215,38 @@ def _iter_offer_dirs(kind_dir: Path) -> list[Path]:
     """
     if not kind_dir.is_dir() or kind_dir.is_symlink():
         return []
-    offers = [
-        Path(entry.path)
-        for entry in os.scandir(kind_dir)
-        if entry.name.startswith("offer_id=") and entry.is_dir(follow_symlinks=False)
-    ]
+    with os.scandir(kind_dir) as entries:
+        offers = [
+            Path(entry.path)
+            for entry in entries
+            if entry.name.startswith("offer_id=")
+            and entry.is_dir(follow_symlinks=False)
+        ]
     offers.sort()
     return offers
 
 
-def _has_files(day_dir: Path) -> bool:
-    """Return whether ``day_dir`` contains at least one regular file.
+def _has_readable_raw_record(day_dir: Path) -> bool:
+    """Return whether ``day_dir`` contains at least one readable raw package.
 
     :param day_dir: ``date=<UTC>`` directory to inspect
-    :return: ``True`` if at least one non-symlink file exists inside ``day_dir``
+    :return: ``True`` if at least one ``.jsonl.gz`` file inside ``day_dir``
+        yields a record with a non-empty ``body`` string
     """
-    for entry in os.scandir(day_dir):
-        if entry.is_file(follow_symlinks=False):
-            return True
+    with os.scandir(day_dir) as entries:
+        gz_paths = sorted(
+            Path(entry.path)
+            for entry in entries
+            if entry.name.endswith(".jsonl.gz") and entry.is_file(follow_symlinks=False)
+        )
+    for path in gz_paths:
+        try:
+            for record in iter_raw(path):
+                body = record.get("body")
+                if isinstance(body, str) and body:
+                    return True
+        except OSError:
+            continue
     return False
 
 
@@ -262,10 +277,10 @@ def _collect_candidates(
 
     Only ``raw/afir/dyn/offer_id=*/date=*``, ``raw/afir/stat/offer_id=*/date=*``
     and ``raw/afir/fetchlog/date=*`` are scanned. For each static offer, the
-    newest ``date=<UTC>`` directory containing at least one file whose Berlin
-    days are already built is protected from deletion. Unbuilt partitions are
-    already retained by the ``last_built_day`` guard, so this also preserves
-    master data needed by catch-up runs of ``build_day`` (#84).
+    newest ``date=<UTC>`` directory containing at least one readable raw record
+    whose Berlin days are already built is protected from deletion. Unbuilt
+    partitions are already retained by the ``last_built_day`` guard, so this
+    also preserves master data needed by catch-up runs of ``build_day`` (#84).
 
     :param data_dir: pipeline data directory
     :param last_built_day: latest built Berlin day, or ``None`` if unavailable
@@ -285,7 +300,7 @@ def _collect_candidates(
             continue
         for utc_day, day_dir in reversed(stat_days):
             _first_berlin, last_berlin = berlin_days_for_utc_day(utc_day)
-            if last_berlin <= last_built_day and _has_files(day_dir):
+            if last_berlin <= last_built_day and _has_readable_raw_record(day_dir):
                 protected_static.add(day_dir)
                 break
 
