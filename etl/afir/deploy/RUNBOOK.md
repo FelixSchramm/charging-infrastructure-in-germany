@@ -1,9 +1,294 @@
 # AFIR Runbook (`hal` / Raspberry Pi OS)
 
-Betriebsanleitung für die AFIR-Pipeline auf `hal`. Die Abschnitte zu Zertifikat,
-Pull-Collector und Speicherpflege werden in #73 ergänzt, der Tagesdienst in #88.
+Schritt-für-Schritt-Anleitung für die Einrichtung und den laufenden Betrieb der
+AFIR-Pipeline auf `hal` (Raspberry Pi OS 64-Bit mit Docker Compose). Der
+Abschnitt zum Tagesdienst (`afir-daily`) wird in #88 ergänzt.
 
-## Push-Empfänger (`afir-receiver`)
+Private Zugangsdaten und Rohdaten liegen immer **außerhalb** des
+Git-Repositories:
+
+- `~/docker/afir/secrets/` — Maschinenzertifikat, Schlüssel, private `.env` und
+  persönliche Abo-Liste (`subscriptions.json`)
+- `/srv/afir/` — Datenverzeichnis für Rohpakete (`raw/`), Zeiger (`state/`) und
+  später die täglichen Auswertungen (`curated/`, `serving/`)
+
+---
+
+## 1. Maschinenzertifikat (mTLS)
+
+**Aktueller Stand auf `hal`:** Das Maschinenzertifikat liegt bereits im
+PEM-Format unter `~/docker/afir/secrets/` (`client.crt.pem`, `client.key.pem`,
+`ca.pem`), das Passwort steht in der `.env`-Datei daneben. Das Zertifikat ist
+gültig bis **29.11.2028**. Für die Erstinbetriebnahme ist hier nichts zu tun.
+
+Das Ablaufdatum lässt sich jederzeit prüfen (`openssl x509` liest das Zertifikat
+aus und gibt nur das Enddatum aus):
+
+```bash
+openssl x509 -in ~/docker/afir/secrets/client.crt.pem -noout -enddate
+```
+
+### Neues Zertifikat aus einer `.p12`-Datei umwandeln
+
+Wenn das Zertifikat erneuert werden muss (z. B. vor dem 29.11.2028), die neue
+`certificate.p12` in `~/docker/afir/secrets/` ablegen und die folgenden Schritte
+ausführen.
+
+In das Secrets-Verzeichnis wechseln (`cd` wechselt das aktuelle
+Arbeitsverzeichnis):
+
+```bash
+cd ~/docker/afir/secrets
+```
+
+Das öffentliche Client-Zertifikat aus der `.p12`-Datei herausziehen
+(`-clcerts -nokeys` schreibt nur das Zertifikat ohne privaten Schlüssel in
+`client.crt.pem`; OpenSSL fragt nach dem Import-Passwort):
+
+```bash
+openssl pkcs12 -in certificate.p12 -clcerts -nokeys -out client.crt.pem
+```
+
+Den privaten Schlüssel ohne Passphrase herausziehen (`-nocerts -nodes` schreibt
+nur den Schlüssel unverschlüsselt in `client.key.pem`, damit der Collector ihn
+beim Start ohne manuelle Eingabe lesen kann):
+
+```bash
+openssl pkcs12 -in certificate.p12 -nocerts -nodes -out client.key.pem
+```
+
+Falls OpenSSL 3 einen Fehler wegen veralteter Verschlüsselung meldet (z. B.
+`unsupported`), bei beiden Befehlen `-legacy` ergänzen (`-legacy` aktiviert
+ältere PKCS#12-Verfahren):
+
+```bash
+openssl pkcs12 -legacy -in certificate.p12 -clcerts -nokeys -out client.crt.pem
+openssl pkcs12 -legacy -in certificate.p12 -nocerts -nodes -out client.key.pem
+```
+
+Zugriffsrechte für den privaten Schlüssel einschränken (`chmod 600` erlaubt nur
+dem eigenen Benutzer Lesen und Schreiben; der Container läuft als UID `1000`,
+wie der Standardbenutzer auf Raspberry Pi OS, und kann die Datei damit weiter
+lesen):
+
+```bash
+chmod 600 ~/docker/afir/secrets/client.key.pem
+```
+
+Das neue Ablaufdatum zur Kontrolle anzeigen (`openssl x509` prüft, ob die neue
+`client.crt.pem` lesbar und gültig ist):
+
+```bash
+openssl x509 -in ~/docker/afir/secrets/client.crt.pem -noout -enddate
+```
+
+Läuft der Collector bereits, den Container neu starten, damit er das neue
+Zertifikat einliest (`restart` startet den Dienst sauber neu):
+
+```bash
+cd ~/code/charging-infrastructure-in-germany/etl/afir/deploy
+docker compose --env-file ~/docker/afir/secrets/.env restart afir-collector
+```
+
+---
+
+## 2. Repository aktualisieren, `.env` und Datenverzeichnis einrichten
+
+### Repository auf `hal` aktualisieren
+
+In den lokalen Checkout wechseln (Pfad anpassen, falls das Repository woanders
+liegt):
+
+```bash
+cd ~/code/charging-infrastructure-in-germany
+```
+
+Die neuesten Änderungen vom Server holen (`git pull --ff-only` übernimmt neue
+Commits sauber ohne automatischen Merge):
+
+```bash
+git pull --ff-only
+```
+
+### Datenverzeichnis anlegen
+
+Das Datenverzeichnis `/srv/afir` anlegen (`sudo mkdir -p` erstellt den Ordner
+mit Administratorrechten, ohne Fehler falls er schon existiert):
+
+```bash
+sudo mkdir -p /srv/afir
+```
+
+Den Besitzer auf den eigenen Benutzer setzen (`sudo chown` übergibt den Ordner
+an deinen Benutzer mit UID `1000`, damit der Docker-Container darin schreiben
+darf):
+
+```bash
+sudo chown "$USER:$USER" /srv/afir
+```
+
+### Private `.env`-Datei aus `.env.example` anlegen
+
+In das Deploy-Verzeichnis wechseln (`cd` geht in den Ordner mit
+`docker-compose.yml` und `.env.example`):
+
+```bash
+cd ~/code/charging-infrastructure-in-germany/etl/afir/deploy
+```
+
+Falls `~/docker/afir/secrets/.env` noch **nicht** existiert, die Vorlage dorthin
+kopieren (`cp -n` kopiert nur, wenn die Zieldatei noch nicht vorhanden ist, und
+überschreibt niemals eine bestehende `.env`):
+
+```bash
+cp -n .env.example ~/docker/afir/secrets/.env
+```
+
+Falls `~/docker/afir/secrets/.env` bereits existiert (z. B. mit dem
+Zertifikatspasswort), die Variablen aus `.env.example` unten anhängen
+(`cat ... >>` hängt den Inhalt an, ohne bestehende Zeilen zu löschen):
+
+```bash
+cat .env.example >> ~/docker/afir/secrets/.env
+```
+
+Den genauen absoluten Pfad zum Secrets-Ordner ausgeben lassen (Docker Compose
+löst `~` in `.env`-Dateien nicht auf; diesen Pfad gleich für
+`AFIR_HOST_SECRETS_DIR` verwenden):
+
+```bash
+echo "$HOME/docker/afir/secrets"
+```
+
+Die `.env`-Datei im Editor öffnen (`nano` öffnet die Datei im Terminal;
+speichern mit `Strg+O` und `Enter`, beenden mit `Strg+X`):
+
+```bash
+nano ~/docker/afir/secrets/.env
+```
+
+Dort diese Variablen setzen bzw. prüfen:
+
+- **Host-Pfade (Pflicht, absolut ohne `~`):**
+  - `AFIR_HOST_DATA_DIR=/srv/afir`
+  - `AFIR_HOST_SECRETS_DIR=/home/<benutzer>/docker/afir/secrets` (Ausgabe von
+    `echo` oben einsetzen)
+- **Mobilithek-Variablen (Collector):** `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
+  (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`) — die Vorgaben aus `.env.example`
+  können unverändert bleiben.
+- **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
+  genutzt wird; siehe Abschnitt 4).
+- **Cloudflare R2 (für den Tagesdienst #88/#94):** `AFIR_R2_ENDPOINT`,
+  `AFIR_R2_BUCKET`, `AFIR_R2_ACCESS_KEY_ID`, `AFIR_R2_SECRET_ACCESS_KEY`
+  eintragen (für den reinen Collector-Betrieb können sie zunächst leer bleiben).
+
+Zugriffsrechte der `.env`-Datei einschränken (`chmod 600` schützt Passwörter,
+Token und R2-Schlüssel vor anderen Benutzern):
+
+```bash
+chmod 600 ~/docker/afir/secrets/.env
+```
+
+### Persönliche Abo-Liste anlegen
+
+Falls `~/docker/afir/secrets/subscriptions.json` noch nicht existiert, die
+Vorlage dorthin kopieren (`cp -n` überschreibt keine vorhandene Datei):
+
+```bash
+cp -n subscriptions.example.json ~/docker/afir/secrets/subscriptions.json
+```
+
+Die Datei öffnen und die eigenen Mobilithek-Abos eintragen (`nano` bearbeitet
+die JSON-Liste; jede `subscription_id` darf nur Ziffern enthalten, `kind` ist
+`stat` oder `dyn`, `mode` ist `pull` oder `push`):
+
+```bash
+nano ~/docker/afir/secrets/subscriptions.json
+```
+
+---
+
+## 3. Collector bauen, testen und starten (`afir-collector`)
+
+Alle `docker compose`-Befehle werden im Verzeichnis `etl/afir/deploy/` mit
+`--env-file ~/docker/afir/secrets/.env` ausgeführt.
+
+In das Deploy-Verzeichnis wechseln (`cd` stellt sicher, dass Docker Compose die
+`docker-compose.yml` findet):
+
+```bash
+cd ~/code/charging-infrastructure-in-germany/etl/afir/deploy
+```
+
+### Image bauen
+
+Das Container-Image bauen (`docker compose build` erstellt das lokale Image
+`afir-pipeline:local` mit Python und allen Abhängigkeiten):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env build
+```
+
+### Erster Test mit genau einem Durchgang (`--once`)
+
+Einen einzelnen Abrufdurchgang direkt im Terminal testen (`run --rm` startet den
+Collector einmal mit `--once`, zeigt die Ausgabe sofort an und entfernt den
+Test-Container danach automatisch):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-collector python -m etl.afir.collector.main --once
+```
+
+Prüfen, ob Zeiger und erste Rohdaten geschrieben wurden (`ls -la` listet die
+angelegten Dateien mit Zeitstempel auf):
+
+```bash
+ls -la /srv/afir/state /srv/afir/raw/afir
+```
+
+### Dauerbetrieb starten und Logs verfolgen
+
+Nur den Pull-Collector im Hintergrund starten (`up -d afir-collector` startet
+den Dienst als Hintergrundprozess; er läuft nach einem Neustart von `hal`
+automatisch wieder an):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector
+```
+
+Wenn `AFIR_PUSH_TOKEN` gesetzt ist und Pull-Collector **und** Push-Empfänger
+gemeinsam laufen sollen, alle Dienste gleichzeitig starten (`up -d` ohne
+Dienstnamen startet alle Container aus `docker-compose.yml`):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d
+```
+
+Prüfen, ob die Container laufen (`ps` zeigt Status und Laufzeit aller
+AFIR-Container an):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env ps
+```
+
+Die laufenden Logs des Collectors mitlesen (`logs -f` zeigt neue Einträge live
+an; mit `Strg+C` beendest du nur die Anzeige, der Collector läuft weiter):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env logs -f afir-collector
+```
+
+Den Collector bei Bedarf sauber anhalten (`stop` beendet laufende Pakete noch
+ordentlich und sichert Zeiger und Abrufprotokoll):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env stop afir-collector
+```
+
+---
+
+## 4. Push-Empfänger (`afir-receiver`)
 
 Der Dienst `afir-receiver` nimmt dynamische Pakete entgegen, die die Mobilithek
 per HTTPS-Push über den Cloudflare-Tunnel (#95) schickt. Der Container ist nur
@@ -67,24 +352,24 @@ Angebote landen verlustfrei unter `offer_id=unknown`).
 
 ### 4. Eingang und Herzschlag prüfen
 
-Prüfen, ob Rohpakete im Datenverzeichnis ankommen (listet die zuletzt
-geänderten Stundendateien auf):
+Prüfen, ob Rohpakete im Datenverzeichnis ankommen (`ls -lt` listet die zuletzt
+geänderten Stundendateien auf, `head` zeigt nur die ersten Zeilen):
 
 ```bash
-ls -lt "${AFIR_HOST_DATA_DIR}/raw/afir/dyn/"offer_id=*/date=*/*.jsonl.gz | head
+ls -lt /srv/afir/raw/afir/dyn/offer_id=*/date=*/*.jsonl.gz | head
 ```
 
 Prüfen, ob jede Minute ein Herzschlag (`"source": "receiver"`, `"alive": true`)
-im Abrufprotokoll landet (gibt die letzten 5 Zeilen aus):
+im Abrufprotokoll landet (`tail -n 5` gibt die letzten 5 Zeilen aus):
 
 ```bash
-tail -n 5 "${AFIR_HOST_DATA_DIR}/raw/afir/fetchlog/"date=*/*.jsonl
+tail -n 5 /srv/afir/raw/afir/fetchlog/date=*/*.jsonl
 ```
 
 ### 5. Häufige Fehler beim Push-Empfänger
 
 - **Container startet immer neu (Exit-Code 2):** `AFIR_PUSH_TOKEN` fehlt in der
-  `.env`-Datei oder `subscriptions.json` ist ungültig (`docker compose logs afir-receiver`
+  `.env`-Datei oder `subscriptions.json` ist ungültig (`docker compose --env-file ~/docker/afir/secrets/.env logs afir-receiver`
   zeigt die Ursache).
 - **Mobilithek meldet HTTP 404:** Pfad oder `AFIR_PUSH_TOKEN` in der Portal-URL
   stimmt nicht mit der `.env`-Datei überein.
@@ -93,3 +378,137 @@ tail -n 5 "${AFIR_HOST_DATA_DIR}/raw/afir/fetchlog/"date=*/*.jsonl
 - **Mobilithek meldet HTTP 500:** Schreibfehler im Datenverzeichnis (meist Platte
   voll — mit `df -h` prüfen). Die Mobilithek wiederholt fehlgeschlagene
   Push-Pakete nicht; betroffene Pakete stehen als `ERROR`-Meldung im Log.
+
+---
+
+## 5. Speicher im Blick behalten
+
+Die Rohdaten wachsen laufend (besonders bei dynamischen Angeboten). Den
+Speicherplatz deshalb regelmäßig prüfen, bis die automatische Bereinigung (#84)
+aktiv ist.
+
+Freien Platz auf der SD-Karte bzw. Festplatte anzeigen (`df -h` listet alle
+Laufwerke und deren Auslastung in lesbaren Einheiten wie GB auf):
+
+```bash
+df -h
+```
+
+Speicherverbrauch der Rohpakete anzeigen (`du -sh` summiert den gesamten Ordner
+`/srv/afir/raw` zu einer einzigen Zahl):
+
+```bash
+du -sh /srv/afir/raw
+```
+
+Bei Bedarf alle Unterordner im Datenverzeichnis einzeln vergleichen (`du -sh`
+mit `*` zeigt die Größe von `raw`, `state` usw. getrennt an):
+
+```bash
+du -sh /srv/afir/*
+```
+
+---
+
+## 6. Häufige Fehler (Pull-Collector)
+
+Die Meldungen stehen im Collector-Log
+(`docker compose --env-file ~/docker/afir/secrets/.env logs --tail 100 afir-collector`):
+
+- **HTTP 200 mit HTML (`unexpected content type 'text/html...'`):** Falscher
+  Pfad in `AFIR_BASE_URL` (z. B. großes `V1.0` statt `v1.0` — die Mobilithek
+  antwortet dann mit der HTML-Startseite statt DATEX II). Richtiger Wert in
+  `.env`: `https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3`.
+- **HTTP 400 (`unexpected HTTP status 400`):** Die Abo-ID ist nicht numerisch
+  (oder das Client-Zertifikat wurde nicht mitgesendet). In
+  `~/docker/afir/secrets/subscriptions.json` prüfen, ob jede `subscription_id`
+  ausschließlich aus Ziffern besteht.
+- **HTTP 403 (`unexpected HTTP status 403`):** Das Zertifikat passt nicht zum
+  Maschinenkonto oder das Abo ist nicht für dieses Maschinenkonto freigegeben.
+  Im Mobilithek-Portal die Zuordnung von Abo und Maschinenkonto sowie die
+  Dateien `client.crt.pem` und `client.key.pem` prüfen.
+- **HTTP 406 (`unexpected HTTP status 406`):** Ein Pflicht-Header fehlt oder
+  wird abgelehnt (die Mobilithek verlangt `Accept-Encoding: gzip`). Der
+  Collector sendet den Header automatisch; tritt 406 dennoch auf, prüfen, ob ein
+  Proxy Header verändert oder ob sich die Mobilithek-Schnittstelle geändert hat.
+- **HTTP 404 (`subscription unknown or access limit exceeded`):** Entweder ist
+  die Abo-ID unbekannt/beendet oder es gab zu viele Zugriffe — die Mobilithek
+  unterscheidet beides nicht. Der Collector pausiert das Abo automatisch mit
+  wachsendem Abstand (5, 10, 20, 40 bis höchstens 60 Minuten) und warnt nach
+  24 Stunden durchgehend 404 deutlich im Log. Abo-ID im Portal prüfen.
+- **TLS-Fehler (`SSLError` oder Zertifikatsfehler):** Meist ist die Systemuhrzeit
+  auf `hal` verstellt oder das Zertifikat ist abgelaufen (oder `client.crt.pem`
+  / `client.key.pem` fehlen bzw. sind nicht lesbar).
+  - Uhrzeit und automatische Zeitsynchronisation prüfen (`timedatectl status`
+    zeigt Datum, Uhrzeit und ob NTP aktiv ist):
+
+    ```bash
+    timedatectl status
+    ```
+
+  - Ablaufdatum des Zertifikats prüfen (`openssl x509` gibt das Enddatum aus):
+
+    ```bash
+    openssl x509 -in ~/docker/afir/secrets/client.crt.pem -noout -enddate
+    ```
+
+- **Container bricht sofort mit Exit-Code `2` ab:** Eine Variable in `.env` oder
+  ein Eintrag in `subscriptions.json` ist ungültig. Die genaue Feldangabe steht
+  im Log (`docker compose --env-file ~/docker/afir/secrets/.env logs afir-collector`).
+
+---
+
+## 7. Nach längerem Ausfall
+
+Nach einem Strom-, Internet- oder Mobilithek-Ausfall musst du **nichts tun**.
+
+- Der Collector prüft bei jedem Durchgang das Alter der gespeicherten Zeiger in
+  `/srv/afir/state/cursor.json`. Ist ein Zeiger älter als
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard: 60 Minuten), setzt der Collector ihn
+  selbstständig zurück (`reset: true` im Abrufprotokoll) und beginnt automatisch
+  beim nächsten Snapshot (#69).
+- Durch `restart: unless-stopped` (Collector) bzw. `restart: always`
+  (Push-Empfänger) starten die Container nach einem Neustart von `hal` wieder
+  von selbst.
+- Nach einem Stromausfall ohne Netzzeit lohnt ein kurzer Blick auf
+  `timedatectl status`, weil sowohl TLS als auch die Zeiger-Altersprüfung eine
+  korrekte Systemuhrzeit brauchen.
+
+---
+
+## 8. Sicherheit und Backups
+
+### Nie ins Git-Repository committen
+
+Diese Dateien gehören **ausschließlich** unter `~/docker/afir/secrets/` bzw.
+`/srv/afir/` und niemals in das öffentliche Repository:
+
+- Maschinenzertifikat und Schlüssel (`*.p12`, `*.pem`, `*.key`)
+- Private `.env`-Datei (Zertifikatspasswort, `AFIR_PUSH_TOKEN`, R2-Schlüssel)
+- Persönliche Abo-Liste (`subscriptions.json`)
+- Rohpakete und Protokolle aus `/srv/afir/`
+
+### Regelmäßiges Backup von `curated/` und `state/`
+
+Die aufbereiteten Tagesdaten (`curated/`, ab Tagesdienst #88) und der
+Abrufzustand (`state/`) sollten regelmäßig auf ein zweites Medium oder einen
+anderen Rechner gesichert werden.
+
+Sobald sowohl `state/` als auch `curated/` vorhanden sind, beide Ordner in ein
+komprimiertes Archiv mit Tagesdatum packen (`tar -czf` erstellt eine
+`.tar.gz`-Sicherung im Home-Verzeichnis):
+
+```bash
+tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state curated
+```
+
+Solange der Tagesdienst (#88) noch nicht läuft und es nur `state/` gibt, reicht
+diese Variante (`tar -czf` packt nur den vorhandenen Ordner `state/`):
+
+```bash
+tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state
+```
+
+Zusätzlich eine sichere Kopie von `~/docker/afir/secrets/` außerhalb von `hal`
+aufbewahren, damit bei einem SD-Karten-Defekt Zertifikat, `.env` und
+`subscriptions.json` sofort wiederherstellbar sind.
