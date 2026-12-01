@@ -28,8 +28,8 @@ PROJECT_ROOT = Path(__file__).parent.parent
 # Object keys in the R2 bucket, written by the ETL scripts in etl/ (see
 # etl/r2_storage.md). Credentials come from environment variables, which
 # Streamlit Cloud fills from the app secrets.
-CHARGING_KEY = "combined_ladestation_ladepunkt.parquet"
-KBA_KEY = "kba_ev_bestand.parquet"
+CHARGING_KEY = "bnetza/combined_ladestation_ladepunkt.parquet"
+KBA_KEY = "kba/kba_ev_bestand.parquet"
 SHAPEFILE = (
     PROJECT_ROOT
     / "02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp"

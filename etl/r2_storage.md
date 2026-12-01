@@ -10,7 +10,7 @@ Vier Umgebungsvariablen, in GitHub als Actions-Secrets und in Streamlit Cloud al
 | Variable | Inhalt |
 |---|---|
 | `R2_ENDPOINT` | `https://<Konto-ID>.r2.cloudflarestorage.com` |
-| `R2_BUCKET` | Name des Buckets |
+| `R2_BUCKET` | Name des Buckets: `charging-infrastructure` |
 | `R2_ACCESS_KEY_ID` | Schlüssel-ID |
 | `R2_SECRET_ACCESS_KEY` | Geheimer Schlüssel |
 
@@ -23,7 +23,7 @@ Lokal: `.env` mit denselben Variablen anlegen (steht in `.gitignore`) und mit
 ## Lösch- und Überschreibkonzept
 
 - **Feste Objektnamen.** Jeder Datensatz hat genau einen Schlüssel
-  (`combined_ladestation_ladepunkt.parquet`, `kba_ev_bestand.parquet`). Ein Upload
+  (`bnetza/combined_ladestation_ladepunkt.parquet`, `kba/kba_ev_bestand.parquet`; `afir/` ist für das AFIR-Epic #60 reserviert). Ein Upload
   ersetzt die alte Datei. R2 hat keine Versionierung eingeschaltet, es sammelt sich
   also nichts an.
 - **Erst prüfen, dann überschreiben.** `write_parquet` bricht ab, wenn die neuen Daten

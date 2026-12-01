@@ -13,8 +13,8 @@ import boto3
 import pandas as pd
 from botocore.exceptions import ClientError
 
-CHARGING_KEY = "combined_ladestation_ladepunkt.parquet"
-KBA_KEY = "kba_ev_bestand.parquet"
+CHARGING_KEY = "bnetza/combined_ladestation_ladepunkt.parquet"
+KBA_KEY = "kba/kba_ev_bestand.parquet"
 
 # A new file must keep at least this share of the previous file's entities.
 # Normal fluctuation is a few percent; a broken source drops far more.

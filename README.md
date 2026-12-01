@@ -68,8 +68,8 @@ The project follows a clear and professional folder structure for organization a
 The [AFIR pipeline](etl/afir/README.md) is being prepared for local operation. Its field reports and public deployment templates live alongside the source.
 
 Both BNetzA pipelines assign district codes (AGS) via the VG250 shapefile and
-overwrite `combined_ladestation_ladepunkt.parquet` in the Cloudflare R2 bucket, with
-the data date as object metadata. KBA overwrites `kba_ev_bestand.parquet` there.
+overwrite `bnetza/combined_ladestation_ladepunkt.parquet` in the Cloudflare R2 bucket `charging-infrastructure`, with
+the data date as object metadata. KBA overwrites `kba/kba_ev_bestand.parquet` there. `afir/` is reserved for the AFIR pipeline (epic #60).
 An upload only happens if the new data passes the plausibility checks (see
 [`etl/r2_storage.md`](etl/r2_storage.md)).
 

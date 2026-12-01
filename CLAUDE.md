@@ -35,9 +35,9 @@ uv run --env-file .env streamlit run 01_app/app.py
   compatibility shims.
 - `etl/afir/` — Mobilithek pipeline, public templates, synthetic fixtures and field reports. Keep private runtime data outside the checkout.
 - `etl/obelis/process_obelis_ladevorgaenge.py` — aggregates manually downloaded OBELIS sessions.
-- R2 object `combined_ladestation_ladepunkt.parquet` — main data (~8 MB), data date
+- R2 object `bnetza/combined_ladestation_ladepunkt.parquet` — main data (~8 MB), data date
   as object metadata `datenstand`.
-- R2 object `kba_ev_bestand.parquet` — KBA EV stock.
+- R2 object `kba/kba_ev_bestand.parquet` — KBA EV stock.
 - `02_data/02_meta_data/…/VG250_KRS.shp` — district shapefile for spatial join.
 
 ## Data pipeline (GitHub Actions)
