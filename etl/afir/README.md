@@ -1,13 +1,13 @@
 # AFIR · Ladeinfrastruktur aus der Mobilithek
 
-Die geplante Pipeline verbindet statische Angaben je Ladepunkt mit zeitlich geordneten Statusmeldungen. Die Arbeit an Collector und Tagesaggregation ist im [Epic #60](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/60) beschrieben.
+Die Pipeline verbindet statische Angaben je Ladepunkt mit zeitlich geordneten Statusmeldungen und rechnet daraus eine Zeile je Ladepunkt und Berliner Kalendertag. Sie läuft auf `hal` (Raspberry Pi 5, Docker Compose); die Entstehung ist im [Epic #60](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/60) beschrieben. Der Code ist offline gegen synthetische Fixtures getestet; der Betrieb auf `hal` ist noch nicht live geprüft (#91, #92).
 
 | Bereich | Inhalt |
 |---|---|
 | `collector/` | Pull-Abruf von Snapshots und Deltas |
 | `receiver/` | HTTP-Push-Empfänger für dynamische Pakete (#96) |
 | `parser/` | Einlesen statischer und dynamischer DATEX-II-Pakete |
-| `etl/afir/` | Tagesaggregation und Veröffentlichung der zusammengefassten Dashboard-Dateien |
+| `etl/afir/*.py` | Tagesaufbereitung (`build_day.py`), Tagesdienst (`daily_runner.py`), Aufbewahrung und Upload der Dashboard-Dateien nach R2 (`publish.py`) |
 | `deploy/` | Öffentliche Betriebsvorlagen für Collector, Empfänger und Tagesdienst |
 | `tests/fixtures/` | Synthetische Beispiele für Offline-Tests |
 | `docs/` | Feldkataloge und technische Messergebnisse |
@@ -16,7 +16,7 @@ Der Feldkatalog beschreibt IDs, Preise und Statuswerte an einem vollständigen B
 
 ## Lokaler Betrieb
 
-Die beiden Host-Verzeichnisse für Daten und Zugangsdaten liegen außerhalb des Git-Checkouts. Der Collector erhält Leserechte auf das Verzeichnis mit Maschinenzertifikat, Schlüssel und persönlicher Abo-Liste. Rohpakete, Tageswerte, Protokolle und Abrufzustand bleiben im privaten Datenverzeichnis. Für den späteren Dashboard-Upload sind die in #94 beschriebenen Aggregate vorgesehen.
+Die beiden Host-Verzeichnisse für Daten und Zugangsdaten liegen außerhalb des Git-Checkouts. Der Collector erhält Leserechte auf das Verzeichnis mit Maschinenzertifikat, Schlüssel und persönlicher Abo-Liste. Rohpakete, Tageswerte, Protokolle und Abrufzustand bleiben im privaten Datenverzeichnis. Nur die beiden Serving-Dateien (`serving/`) gehen täglich über den Tagesdienst nach R2 (`afir/`, #94).
 
 Die Umgebungsvorlage enthält alle Konfigurationsnamen für Mobilithek und R2 (#94) ohne echte Werte. Für den Betrieb eine Kopie außerhalb des Repositories anlegen, dort die Pfade und Zugangsdaten setzen und Compose mit `--env-file <Pfad>` starten. [Umgebungsvorlage](deploy/.env.example) · [Runbook für `hal`](deploy/RUNBOOK.md)
 
@@ -509,7 +509,7 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 
 **Regeln:**
 
-- **Erster Start:** Fehlt `state/last_built_day`, wird nur der gestrige Tag aufbereitet, weil der Beginn der Rohdaten unbekannt ist. Ältere Tage vorher mit `python -m etl.afir.build_day --date ... --until ...` nachrechnen.
+- **Erster Start:** Fehlt `state/last_built_day`, wird nur der gestrige Tag aufbereitet, weil der Beginn der Rohdaten unbekannt ist. Ältere Tage vorher mit `python -m etl.afir.build_day --date ... --until ...` nachrechnen. Das ist nicht nur für eine lückenlose Reihe nötig: Setzt der Lauf die Marke auf gestern, darf die Aufbewahrung im selben Durchgang nie aufbereitete Rohdaten löschen, die älter als `AFIR_RAW_RETENTION_DAYS` sind.
 - **Beschädigte Marke:** Existiert `state/last_built_day`, ist aber nicht lesbar oder kein Datum, loggt der Dienst einen Fehler und rechnet nichts, damit keine Lücke unbemerkt bleibt. Upload und Aufbewahrung laufen trotzdem (die Aufbewahrung löscht bei unlesbarer Marke nichts).
 - **Termin und Sommerzeit:** Der nächste Termin ist das nächste `03:30` in `Europe/Berlin`; die Wartezeit wird in UTC berechnet und beträgt am Tag der Umstellung 23 bzw. 25 Stunden. `03:30` liegt nie in der Umstellungsstunde. Wacht der Dienst kurz vor dem Termin auf, läuft der Durchgang einfach früher; er ist wiederholbar, weil `build_day` Tage ersetzt statt anzuhängen.
 - **Beenden:** Ein Beenden-Signal wirkt zwischen zwei Durchgängen sofort. Mitten im Durchgang ist ein Abbruch (`SIGKILL` nach `stop_grace_period`) unkritisch, weil `build_day` seine Ausgaben atomar schreibt und `state/last_built_day` zuletzt.
@@ -519,7 +519,7 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 ## Container und Deploy (`deploy/`)
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
-- `deploy/Dockerfile.dockerignore`: begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus.
+- `deploy/Dockerfile.dockerignore`: begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus. **Bekannte Lücke:** Das Kreis-Shapefile `02_data/.../VG250_KRS.shp` gehört nicht dazu; `sites.py` findet es im Container nicht und lässt `ags`/`kreis`/`bundesland` leer (Details und Prüfbefehl im [Runbook](deploy/RUNBOOK.md), Abschnitt 3).
 - `deploy/docker-compose.yml`: definiert `afir-collector` (`restart: unless-stopped`) und `afir-receiver` (`restart: always`, nur im internen Netz auf Port `8080`, Healthcheck auf `/health`), beide mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` (#88, gleiches Image, Befehl `python -m etl.afir.daily_runner`, `restart: unless-stopped`) mountet nur das Datenverzeichnis (kein Zertifikat), bekommt `AFIR_RAW_RETENTION_DAYS`, `AFIR_CURSOR_MAX_AGE_MIN` und `AFIR_R2_*` aus der `.env` und ist auf `1.0` CPU und `1G` RAM begrenzt (Startwert, wird in #92 geprüft).
 - `deploy/.env.example`: Vorlage aller Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`).
 - [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md): Betriebsanleitung für `hal` (Zertifikat, Einrichtung, Pull-Collector, Push-Empfänger, Tagesdienst, Speicher, Fehlersuche und Backup).
