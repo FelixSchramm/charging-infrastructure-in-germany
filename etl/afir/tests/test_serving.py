@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from etl.afir import build_day as build_day_mod
+from etl.afir import serving as serving_mod
 from etl.afir.build_day import build_day, build_range
 from etl.afir.collector.client import FetchResult
 from etl.afir.collector.config import Subscription
@@ -20,6 +21,7 @@ from etl.afir.collector.fetchlog import FetchLogResult, append_fetchlog
 from etl.afir.collector.raw import append_raw
 from etl.afir.coverage import day_bounds_utc
 from etl.afir.output import DAILY_SCHEMA, SITES_SCHEMA, write_daily, write_sites
+from etl.afir.parser.parse_static import POINT_COLUMNS
 from etl.afir.serving import (
     KREIS_DAY_FILENAME,
     KREIS_DAY_SCHEMA,
@@ -760,3 +762,65 @@ def test_serving_handles_ieee_nan_values_in_parquet(tmp_path: Path):
     assert op_df.loc[0, "utilization_pct"] == pytest.approx(50.0)
     assert op_df.loc[0, "median_price_kwh"] == pytest.approx(0.55)
     assert op_df.loc[0, "mean_coverage_pct"] == pytest.approx(100.0)
+
+
+def test_serving_reads_partitions_written_with_an_older_schema(tmp_path: Path):
+    """Partitions written before a schema extension must not break the scan.
+
+    ``afir_sites`` gained the district/register columns in #86. Without
+    ``union_by_name`` DuckDB binds the first file's columns and fails on the
+    other files, which would abort ``build_day`` before ``last_built_day``.
+    """
+    old_sites = pa.Table.from_pandas(
+        pd.DataFrame([_site_row("DE*OLD*1", operator_id="DE*OLD")])[POINT_COLUMNS],
+        schema=pa.schema([SITES_SCHEMA.field(name) for name in POINT_COLUMNS]),
+        preserve_index=False,
+    )
+    old_dir = tmp_path / "curated" / "afir_sites" / f"snapshot_date={DAY1.isoformat()}"
+    old_dir.mkdir(parents=True)
+    pq.write_table(old_sites, old_dir / "sites.parquet")
+    write_daily(pd.DataFrame([_daily_row(DAY1, "DE*OLD*1")]), tmp_path, DAY1)
+    _write_curated_day(
+        tmp_path,
+        DAY2,
+        [_daily_row(DAY2, "DE*OLD*1")],
+        [_site_row("DE*OLD*1", operator_id="DE*OLD")],
+    )
+
+    result = build_serving(tmp_path)
+    kreis_df = pd.read_parquet(result.kreis_path)
+    op_df = pd.read_parquet(result.operator_path)
+
+    # The old snapshot has no ``ags``: DAY1 is missing from the district table
+    # but still counted per operator.
+    assert list(kreis_df["date"]) == [DAY2]
+    assert list(op_df["date"]) == [DAY1, DAY2]
+
+
+def test_duckdb_spills_inside_the_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """DuckDB must spill below ``<data_dir>/.staging``, not into the CWD.
+
+    The container runs as ``afir`` in the root-owned ``/app``; DuckDB's default
+    spill directory ``./.tmp`` would fail there once its memory limit is hit.
+    """
+    _write_curated_day(
+        tmp_path, DAY2, [_daily_row(DAY2, "DE*S*1")], [_site_row("DE*S*1")]
+    )
+    real_connect = serving_mod.duckdb.connect
+    temp_dirs: list[Path] = []
+
+    def recording_connect(*args, **kwargs):
+        """Record the spill directory DuckDB actually uses."""
+        con = real_connect(*args, **kwargs)
+        setting = con.execute("SELECT current_setting('temp_directory')").fetchone()
+        temp_dirs.append(Path(setting[0]))
+        return con
+
+    monkeypatch.setattr(serving_mod.duckdb, "connect", recording_connect)
+    build_serving(tmp_path)
+
+    assert len(temp_dirs) == 1
+    assert temp_dirs[0].is_relative_to(tmp_path / ".staging")
+    assert not temp_dirs[0].exists()

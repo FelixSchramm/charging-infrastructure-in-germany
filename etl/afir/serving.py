@@ -85,7 +85,9 @@ OPERATOR_DAY_SCHEMA = pa.schema(
 # Shared CTE joining each curated daily row to the latest static snapshot on or
 # before that day. Matching by ``evse_id`` bridges separate static and dynamic
 # Mobilithek offers; exact ``offer_id`` matches break ties deterministically so
-# duplicate static rows never fan out counts or sums.
+# duplicate static rows never fan out counts or sums. ``union_by_name`` keeps
+# partitions written before a schema extension readable (missing columns are
+# NULL) instead of failing the whole scan.
 _JOINED_CTE = """
 WITH daily_raw AS (
     SELECT
@@ -101,7 +103,7 @@ WITH daily_raw AS (
         utilization_0622_pct,
         occupancy_count,
         price_kwh_time_weighted
-    FROM read_parquet($daily_files, hive_partitioning=false)
+    FROM read_parquet($daily_files, hive_partitioning=false, union_by_name=true)
 ),
 sites_raw AS (
     SELECT
@@ -115,7 +117,8 @@ sites_raw AS (
     FROM read_parquet(
         $sites_files,
         hive_partitioning=true,
-        hive_types={'snapshot_date': 'DATE'}
+        hive_types={'snapshot_date': 'DATE'},
+        union_by_name=true
     )
     WHERE evse_id IS NOT NULL
 ),
@@ -417,7 +420,14 @@ def build_serving(
             "schnell_kw": float(SCHNELL_THRESHOLD_KW),
             "min_coverage_pct": threshold,
         }
-        with duckdb.connect() as con:
+        # DuckDB spills to ``./.tmp`` by default; the container's CWD is not
+        # writable, so spill below the data directory's staging area instead.
+        with (
+            _staging_dir(base_dir) as run_dir,
+            duckdb.connect(
+                config={"temp_directory": str(run_dir / "duckdb_tmp")}
+            ) as con,
+        ):
             kreis_table = con.execute(_KREIS_DAY_SQL, params).to_arrow_table()
             operator_table = con.execute(_OPERATOR_DAY_SQL, params).to_arrow_table()
 
