@@ -37,3 +37,22 @@ Der Gesamtdurchgang begann um 04:34:56 Uhr MEZ mit leeren Test-Cursorn. Die Pilo
 Die gespeicherten Pakete hatten zusammen 717.923.380 Byte entpackten Inhalt. Die sechs HTTP-204-Antworten entfielen auf **ParkLade** und **Evry Operations GmbH** (jeweils statisch und dynamisch), **Audi charging hub** (dynamisch) und **K.u.L. Rudnick Bau und Bauträger GmbH** (statisch). Alle übrigen aktiven Abos lieferten mindestens ein Paket. Der Befund gilt für diesen Abrufzeitpunkt.
 
 Das dynamische Abo von **ELU Mobility** lieferte ein Paket und antwortete danach mit HTTP 304. **m8mit** (msu solutions GmbH) lieferte dynamisch zwei Pakete bis zum Testlimit. Push-Zustellung bleibt offen, da der Export ausschließlich Pull-Abos enthielt.
+
+## Inhalt der Rohpakete
+
+Alle 117 Rohpakete stimmten in Anzahl und entpackter Bytezahl mit dem Fetchlog überein. Alle 86 Abos mit Daten lieferten mindestens eine Parserzeile. Die Parser erkannten in jedem Paket die zur Abo-Art passende DATEX-II-Struktur, ohne dass ein Paket an einem Parserfehler scheiterte.
+
+| Ergebnis | Statisch | Dynamisch |
+|---|---:|---:|
+| Pakete | 44 | 73 |
+| Ladepunkt- bzw. Statuszeilen vor Deduplizierung | 202.059 | 195.478 |
+| Unterschiedliche Ladepunktreferenzen, je Angebot gezählt | 196.620 | 186.014 |
+
+Von den 73 dynamischen Paketen erkannten die Parser 41 als Snapshot und 31 als Delta. Ein Paket von GP JOULE Connect lieferte 842 Statuszeilen mit unbekanntem Austauschprotokoll. Ein strukturell gültiges Paket von Eulektro enthielt keine Statuszeile. Das andere Paket desselben Abos lieferte Statusdaten.
+
+| Dynamisches Angebot | Statuszeilen | Unterschiedliche dynamische Ladepunkte | Davon im statischen Partnerabo mit EVSE-ID gefunden |
+|---|---:|---:|---:|
+| elu-mobility | 1 | 1 | 1 von 1 (26 statische Ladepunkte) |
+| m8mit | 358 | 357 | 351 von 357 (354 statische Ladepunkte) |
+
+Bei den Tarifen meldete der statische Parser Nettopreise ohne Steuersatz für e-clearing.net. Für diese Preisbestandteile bleibt der Bruttopreis offen. Bei Monta, Ampeco und e-clearing.net übersprang er nicht unterstützte Preisarten.
