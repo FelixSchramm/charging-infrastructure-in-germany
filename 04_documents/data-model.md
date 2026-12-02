@@ -99,9 +99,10 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | --- | --- |
 | Source | Mobilithek DATEX II v3 dynamic offers (snapshots + deltas), joined with `afir_sites` |
 | Cadence | daily (one run per Berlin day) |
-| Write pattern | **append-only** — new days are added; a re-run or a correction rewrites the affected month partition completely |
+| Write pattern | **append-only** — one file `events_YYYY-MM-DD.parquet` per Berlin day inside the month partition; a re-run replaces that day's file (written via `.staging/`, then `os.replace`) |
 | Partitioning | `year=YYYY/month=MM` |
 | Location | `curated/afir_events/` on hal |
+| Size | TODO: measure (#92) |
 | Notes | One row per real change of status class or price field per charging point (`evse_id`, `refill_point_idg`, `offer_id`, `ts`, `status_class`, `raw_status`, prices, `currency`, `source` = `snapshot|delta|gap`). Built from the state model below. |
 
 #### `afir_daily` — one row per charging point and day
@@ -113,6 +114,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Write pattern | full replace of the day's partition |
 | Partitioning | `date=YYYY-MM-DD` (Berlin day) |
 | Location | `curated/afir_daily/` on hal |
+| Size | TODO: measure (#92) |
 | Notes | Schema (from #82): `date`, `evse_id`, `offer_id`, `occupied_min`, `available_min`, `out_of_order_min`, `unknown_min`, `coverage_pct`, `utilization_pct`, `utilization_0622_pct`, `occupancy_count`, `price_kwh_min`, `price_kwh_max`, `price_kwh_time_weighted`, `price_minute`, `price_session`, `currency`, `price_change_count`. |
 
 #### `afir_sites` — static master data
@@ -124,14 +126,37 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Write pattern | full replace per snapshot |
 | Partitioning | `snapshot_date=YYYY-MM-DD` |
 | Location | `curated/afir_sites/` on hal |
-| Notes | Maps the internal charging point UUID (`refill_point_idg`) to the `evse_id` and the BNetzA station id (`stationIdBNetzA`, or the numeric `operatorIdBNetzA` on the station object). Without it the dynamic data cannot be evaluated: deltas only reference the UUID. |
+| Size | TODO: measure (#92) |
+| Notes | Maps the internal charging point UUID (`refill_point_idg`) to the `evse_id` and the BNetzA station id (`stationIdBNetzA`, or the numeric `operatorIdBNetzA` on the station object). Without it the dynamic data cannot be evaluated: deltas only reference the UUID. Columns: the 15 parser columns (`offer_id`, `table_idg`, `site_idg`, `station_idg`, `refill_point_idg`, `refill_point_version`, `evse_id`, `station_id_bnetza`, `operator_id`, `latitude`, `longitude`, `postcode`, `max_power_kw`, `connector_types`, `last_updated`) plus the enrichment from #86: `ags`, `kreis`, `bundesland` (spatial join with VG250) and `bnetza_ladestation_id`, `bnetza_ladepunkt_id`, `match_method` (`station_id`, `coords`, `none`), `match_distance_m` (link to the BNetzA register; empty while the register is not readable on hal). |
+
+#### `afir_quality` — data quality per offer and day
+
+| | |
+| --- | --- |
+| Source | `afir_daily`, end state, `afir_sites` and the fetch log of the day |
+| Cadence | daily |
+| Write pattern | full replace of the day's partition |
+| Partitioning | `date=YYYY-MM-DD` (Berlin day) |
+| Location | `curated/afir_quality/` on hal, **not uploaded to R2** |
+| Size | TODO: measure (#92) |
+| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
 
 #### AFIR serving files in R2
 
 `serving/afir_kreis_day.parquet` (per `date`, `ags`, power class) and
 `serving/afir_operator_day.parquet` (per `date`, `operator_id`) hold the full history, are
 recomputed daily and uploaded as a whole to the R2 objects `afir/afir_kreis_day.parquet` and
-`afir/afir_operator_day.parquet`. A few MB per year.
+`afir/afir_operator_day.parquet`. Size: TODO: measure (#92); a few MB per year expected.
+
+- `afir_kreis_day` columns: `date`, `ags`, `max_power_class` (`AC`, `DC`, `HPC`), `evse_count`,
+  `utilization_pct`, `utilization_0622_pct`, `occupancy_count`, `median_price_kwh`,
+  `mean_coverage_pct`.
+- `afir_operator_day` columns: `date`, `operator_id`, `evse_count`, `utilization_pct`,
+  `out_of_order_pct`, `median_price_kwh`, `mean_coverage_pct`.
+- Only charging points with `coverage_pct >= 80` enter utilization and median price; the
+  link to `afir_sites` runs over `evse_id` and the latest snapshot on or before the day.
+- Before every upload the new file is checked against the R2 object: it must not be empty and
+  must not contain fewer days or fewer districts/operators than the old one (`publish.py`).
 
 #### State model: snapshot + deltas
 
@@ -154,13 +179,20 @@ arrival order; a new snapshot clears the buffer, and expired packages cannot be 
 | Path | Content |
 | --- | --- |
 | `raw/afir/{dyn\|stat}/offer_id=<id>/date=<UTC>/<HH>Z.jsonl.gz` | packages exactly as received, one line per package, hourly files by UTC |
-| `raw/afir/fetchlog/date=<UTC>/<HH>Z.jsonl` | one line per request: offer, HTTP status, ETag, `Last-Modified`, receive time |
-| `curated/afir_events/year=YYYY/month=MM/` | `afir_events` |
+| `raw/afir/fetchlog/date=<UTC>/<HH>Z.jsonl` | one line per collector pass (per offer: outcome, HTTP status, `Last-Modified`, package and byte counts, cursor reset) and one heartbeat per minute of the push receiver |
+| `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet` | `afir_events` |
 | `curated/afir_daily/date=YYYY-MM-DD/` | `afir_daily` |
 | `curated/afir_sites/snapshot_date=YYYY-MM-DD/` | `afir_sites` |
+| `curated/afir_quality/date=YYYY-MM-DD/` | `afir_quality` |
 | `serving/afir_kreis_day.parquet`, `serving/afir_operator_day.parquet` | files uploaded to R2 |
 | `state/cursor.json` | fetch cursor (ETag) per subscription |
 | `state/afir_state/date=YYYY-MM-DD/state.parquet` | end state per charging point as carry-in for the next day |
+| `state/last_built_day` | last Berlin day built without a gap (`YYYY-MM-DD`); the daily service resumes after it and the raw retention never deletes raw data of unbuilt days |
+| `.staging/` | temporary write area on the same filesystem; outputs are built here and moved into place atomically |
+
+Raw data are kept for `AFIR_RAW_RETENTION_DAYS` (default 14) and only after the day is built;
+`curated/`, `serving/` and `state/` are never deleted automatically. Raw size per day: TODO:
+measure (#92); the planning value is about 0.2 GB per day.
 
 ## Serving artefacts
 
@@ -184,4 +216,4 @@ pulling unchanged sources every night:
 | `update_daily` | charging points, sessions, weather | daily |
 | `update_monthly` | EV stock (KBA) | monthly |
 | `update_reference` | municipalities / geometries | manual / on change |
-| AFIR daily service on hal (Docker Compose, no workflow) | `afir_events`, `afir_daily`, `afir_sites`, AFIR serving files | continuous fetch, daily processing |
+| AFIR daily service on hal (Docker Compose, no workflow) | `afir_events`, `afir_daily`, `afir_sites`, `afir_quality`, AFIR serving files | continuous fetch, daily processing at 03:30 Europe/Berlin |

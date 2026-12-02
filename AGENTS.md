@@ -33,11 +33,18 @@ uv run --env-file .env streamlit run 01_app/app.py
   plausibility check before every overwrite. Explained in `etl/r2_storage.md`.
   Shared by the BNetzA and KBA pipelines; `scripts/` only holds thin
   compatibility shims.
-- `etl/afir/` — Mobilithek pipeline, public templates, synthetic fixtures and field reports. Keep private runtime data outside the checkout.
+- `etl/afir/` — AFIR pipeline for the Mobilithek (collector, push receiver, DATEX II parsers,
+  daily processing, serving upload), synthetic fixtures, field reports. Runs on the Raspberry Pi
+  "hal", not in GitHub Actions. Package docs: `etl/afir/README.md`. Keep private runtime data
+  outside the checkout.
+- `etl/afir/deploy/` — Dockerfile, Compose file, `.env.example`, `subscriptions.example.json` and
+  `RUNBOOK.md` for hal (services `afir-collector`, `afir-receiver`, `afir-daily`).
 - `etl/obelis/process_obelis_ladevorgaenge.py` — aggregates manually downloaded OBELIS sessions.
 - R2 object `bnetza/combined_ladestation_ladepunkt.parquet` — main data (~8 MB), data date
   as object metadata `datenstand`.
 - R2 object `kba/kba_ev_bestand.parquet` — KBA EV stock.
+- R2 objects `afir/afir_kreis_day.parquet`, `afir/afir_operator_day.parquet` — AFIR serving
+  files (full history), overwritten daily by the `afir-daily` service on hal (#94).
 - `02_data/02_meta_data/…/VG250_KRS.shp` — district shapefile for spatial join.
 
 ## Data pipeline (GitHub Actions)
@@ -47,6 +54,10 @@ uv run --env-file .env streamlit run 01_app/app.py
 - `.github/workflows/update_data.yml` — monthly (5th, 06:00 UTC), XLSX fallback,
   overwrites the same object.
 - `.github/workflows/update_kba_data.yml` — yearly (May 5, 06:00 UTC), overwrites the KBA parquet.
+- AFIR (not a workflow): the `afir-daily` Compose service on hal builds the daily values at
+  03:30 Europe/Berlin and uploads the two serving files to R2 `afir/` (#94, credentials
+  `AFIR_R2_*` in the private env file on hal, not the workflow secrets). Raw data and `curated/`
+  stay on hal. See `etl/afir/deploy/RUNBOOK.md`.
 - Data is **not** in the repo. Secrets `R2_*` in GitHub (read/write token) and
   Streamlit Cloud (read-only token).
 

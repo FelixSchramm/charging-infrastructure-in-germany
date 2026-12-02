@@ -8,8 +8,8 @@ Git-Repositories:
 
 - `~/docker/afir/secrets/` — Maschinenzertifikat, Schlüssel, private `.env` und
   persönliche Abo-Liste (`subscriptions.json`)
-- `/srv/afir/` — Datenverzeichnis für Rohpakete (`raw/`), Zeiger (`state/`) und
-  später die täglichen Auswertungen (`curated/`, `serving/`)
+- `/srv/afir/` — Datenverzeichnis für Rohpakete (`raw/`), Zeiger und Endstände
+  (`state/`) sowie die täglichen Auswertungen (`curated/`, `serving/`)
 
 ---
 
@@ -174,13 +174,23 @@ Dort diese Variablen setzen bzw. prüfen:
     `echo` oben einsetzen)
 - **Mobilithek-Variablen (Collector):** `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
   (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
-  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`) — die Vorgaben aus `.env.example`
-  können unverändert bleiben.
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`), `AFIR_MIN_FREE_GB` (Standard `10`,
+  siehe Abschnitt 6) — die Vorgaben aus `.env.example` können unverändert
+  bleiben.
+- **Tagesdienst:** `AFIR_RAW_RETENTION_DAYS` (Standard `14`; Abschnitt 5).
 - **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
   genutzt wird; siehe Abschnitt 4).
 - **Cloudflare R2 (für den Tagesdienst #88/#94):** `AFIR_R2_ENDPOINT`,
   `AFIR_R2_BUCKET`, `AFIR_R2_ACCESS_KEY_ID`, `AFIR_R2_SECRET_ACCESS_KEY`
   eintragen (für den reinen Collector-Betrieb können sie zunächst leer bleiben).
+- **BNetzA-Verknüpfung (optional):** `afir-daily` bekommt von Compose keine
+  `R2_*`-Variablen. Ohne sie bleiben `bnetza_ladestation_id`,
+  `bnetza_ladepunkt_id`, `match_method` und `match_distance_m` in `afir_sites`
+  leer und `station_id_bnetza_pct` im Qualitätsbericht ist `NULL`; die
+  Kreiszuordnung (`ags`) ist davon nicht betroffen. Soll das Register gelesen
+  werden, einen **lesenden** Token als `R2_ENDPOINT`, `R2_BUCKET`,
+  `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` in die `.env` eintragen und die
+  vier Variablen im Dienst `afir-daily` von `docker-compose.yml` ergänzen.
 
 Zugriffsrechte der `.env`-Datei einschränken (`chmod 600` schützt Passwörter,
 Token und R2-Schlüssel vor anderen Benutzern):
@@ -229,6 +239,27 @@ Das Container-Image bauen (`docker compose build` erstellt das lokale Image
 docker compose --env-file ~/docker/afir/secrets/.env build
 ```
 
+### Bekannte Lücke: Kreis-Shapefile fehlt im Image
+
+Das Image kopiert nur `etl/` (`Dockerfile`, `Dockerfile.dockerignore`). Die
+Kreiszuordnung (`sites.py`, `add_ags`) liest aber
+`/app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp`.
+Fehlt die Datei, überspringt `add_ags` die Zuordnung nur mit einer
+`print`-Warnung (`Shapefile nicht gefunden`): `ags`, `kreis` und `bundesland`
+bleiben leer, `afir_kreis_day.parquet` hat dann keine Zeilen und
+`publish_serving` bricht den Upload beider Dateien mit „leer“ ab. Vor #91
+prüfen, ob die Datei im Image liegt (`ls` gibt den Pfad aus oder meldet, dass
+er fehlt):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
+  ls /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp
+```
+
+Fehlt sie, muss das Image `VG250_KRS.shp` samt `.shx`, `.dbf`, `.prj` und
+`.cpg` (zusammen 8 MB) enthalten (`COPY` im `Dockerfile` und Freigabe in `Dockerfile.dockerignore`)
+oder Compose muss das Verzeichnis einbinden. Das ist noch nicht umgesetzt.
+
 ### Erster Test mit genau einem Durchgang (`--once`)
 
 Einen einzelnen Abrufdurchgang direkt im Terminal testen (`run --rm` startet den
@@ -257,11 +288,12 @@ docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector
 ```
 
 Wenn `AFIR_PUSH_TOKEN` gesetzt ist und Pull-Collector **und** Push-Empfänger
-gemeinsam laufen sollen, alle Dienste gleichzeitig starten (`up -d` ohne
-Dienstnamen startet alle Container aus `docker-compose.yml`):
+gemeinsam laufen sollen, beide Dienste nennen. Ein `up -d` ohne Dienstnamen
+startet auch `afir-daily`, und der gehört erst nach dem Nachrechnen älterer
+Tage gestartet (Abschnitt 5):
 
 ```bash
-docker compose --env-file ~/docker/afir/secrets/.env up -d
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-receiver
 ```
 
 Prüfen, ob die Container laufen (`ps` zeigt Status und Laufzeit aller
@@ -414,8 +446,12 @@ docker compose --env-file ~/docker/afir/secrets/.env logs -f afir-daily
 Nach einem Lauf steht am Ende `Daily run finished: built N day(s) [...]`. Der
 Dienst braucht kein Zertifikat; er liest nur das Datenverzeichnis und die
 `AFIR_R2_*`-Variablen. Beim ersten Start ohne `state/last_built_day` wird nur
-der gestrige Tag aufbereitet. Ältere Tage vorher von Hand nachrechnen (siehe
-unten), damit die Reihe lückenlos beginnt.
+der gestrige Tag aufbereitet. Ältere Tage **vorher** von Hand nachrechnen (siehe
+unten, `build_day --date ... --until ...`), und zwar bevor `afir-daily` zum
+ersten Mal läuft: Danach steht die Marke auf gestern, und die Aufbewahrung im
+selben Durchgang löscht nie aufbereitete Rohdaten, die älter als
+`AFIR_RAW_RETENTION_DAYS` sind. Das betrifft nur Rohdaten, die beim ersten Start
+älter als 14 Tage sind; beim Testbetrieb mit frischen Daten tritt es nicht auf.
 
 ### Fehler und Wiederholung
 
@@ -438,6 +474,27 @@ unten), damit die Reihe lückenlos beginnt.
   rechnet dann nichts, damit keine Lücke unbemerkt bleibt. Den Inhalt prüfen
   (`cat /srv/afir/state/last_built_day`, erwartet wird ein Datum wie
   `2026-12-01`) und die Datei korrigieren.
+
+### Qualitätsbericht ansehen
+
+Nach jedem aufbereiteten Tag schreibt der Dienst eine Zeile je dynamischem
+Angebot nach `curated/afir_quality/` (bleibt auf `hal`, geht nicht nach R2).
+Die fünf Angebote mit der schlechtesten Abdeckung stehen als Zeile
+`Worst AFIR coverage on <Tag>: ...` im Log (`grep` filtert nur diese Zeilen):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env logs afir-daily | grep 'Worst AFIR coverage'
+```
+
+Den vollständigen Bericht eines Tages als Tabelle ausgeben (`run --rm` startet
+einen einmaligen Container; pandas liest die Parquet-Datei und gibt alle
+Spalten aus, die Spalten sind in der README unter „Qualitätsbericht“
+erklärt):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
+  python -c "import pandas as pd; print(pd.read_parquet('/data/curated/afir_quality/date=2026-12-01/quality.parquet').to_string())"
+```
 
 ### Sofort nachrechnen oder hochladen
 
@@ -473,6 +530,21 @@ docker compose --env-file ~/docker/afir/secrets/.env stop afir-daily
 Die Rohdaten wachsen laufend (besonders bei dynamischen Angeboten). Den
 Speicherplatz deshalb regelmäßig prüfen. Der Tagesdienst (Abschnitt 5) löscht
 alte, schon aufbereitete Rohdaten selbst.
+
+Fällt der freie Platz unter `AFIR_MIN_FREE_GB` (Standard 10 GiB), schreibt der
+Collector keine Rohdaten mehr und lässt die Zeiger unverändert. In jedem
+Durchgang erscheint dann eine `WARNING` im Log und das Abrufprotokoll bekommt
+`final_outcome = "error"`. Sobald wieder Platz frei ist, läuft der Abruf von
+selbst weiter; in der Zwischenzeit verfallene Pakete lassen sich nicht
+nachholen.
+
+Den Probelauf der Aufbewahrung ohne Löschen starten (`--dry-run` listet nur
+auf, was gelöscht würde):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
+  python -m etl.afir.retention --dry-run
+```
 
 Freien Platz auf der SD-Karte bzw. Festplatte anzeigen (`df -h` listet alle
 Laufwerke und deren Auslastung in lesbaren Einheiten wie GB auf):
@@ -593,24 +665,35 @@ Diese Dateien gehören **ausschließlich** unter `~/docker/afir/secrets/` bzw.
 
 ### Regelmäßiges Backup von `curated/` und `state/`
 
-Die aufbereiteten Tagesdaten (`curated/`, ab Tagesdienst #88) und der
-Abrufzustand (`state/`) sollten regelmäßig auf ein zweites Medium oder einen
-anderen Rechner gesichert werden.
+Die aufbereiteten Tagesdaten (`curated/`, vom Tagesdienst) und der Abrufzustand
+(`state/` mit Zeigern und Endständen) sollten regelmäßig auf ein zweites Medium
+oder einen anderen Rechner gesichert werden. `curated/` ist der einzige Ort der
+Tageswerte je Ladepunkt; nach der Aufbewahrungsfrist gibt es die Rohdaten nicht
+mehr. `serving/` lässt sich aus `curated/` neu berechnen.
 
-Sobald sowohl `state/` als auch `curated/` vorhanden sind, beide Ordner in ein
-komprimiertes Archiv mit Tagesdatum packen (`tar -czf` erstellt eine
-`.tar.gz`-Sicherung im Home-Verzeichnis):
+Beide Ordner in ein komprimiertes Archiv mit Tagesdatum packen (`tar -czf`
+erstellt eine `.tar.gz`-Sicherung im Home-Verzeichnis; vor dem ersten
+aufbereiteten Tag fehlt `curated/`, dann nur `state` angeben):
 
 ```bash
 tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state curated
 ```
 
-Solange der Tagesdienst (#88) noch nicht läuft und es nur `state/` gibt, reicht
-diese Variante (`tar -czf` packt nur den vorhandenen Ordner `state/`):
+So wird eine Sicherung zurückgespielt (Dienste vorher anhalten, damit nichts
+in die Ordner schreibt; `tar -xzf` packt `state/` und `curated/` zurück nach
+`/srv/afir` und überschreibt gleichnamige Dateien; das Datum im Dateinamen
+anpassen; `afir-receiver` nur mitstarten, wenn `AFIR_PUSH_TOKEN` gesetzt ist,
+sonst bricht er ab und startet wegen `restart: always` immer wieder neu):
 
 ```bash
-tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state
+docker compose --env-file ~/docker/afir/secrets/.env stop
+tar -xzf ~/afir-backup-2026-12-01.tar.gz -C /srv/afir
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-daily
 ```
+
+Danach in den Logs von `afir-daily` prüfen, dass der nächste Lauf ab
+`state/last_built_day` + 1 fortsetzt. Die Rücksicherung gilt erst als geübt,
+wenn sie einmal vollständig durchgespielt wurde (Epic #60).
 
 Zusätzlich eine sichere Kopie von `~/docker/afir/secrets/` außerhalb von `hal`
 aufbewahren, damit bei einem SD-Karten-Defekt Zertifikat, `.env` und
