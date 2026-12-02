@@ -682,12 +682,13 @@ tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state curated
 So wird eine Sicherung zurückgespielt (Dienste vorher anhalten, damit nichts
 in die Ordner schreibt; `tar -xzf` packt `state/` und `curated/` zurück nach
 `/srv/afir` und überschreibt gleichnamige Dateien; das Datum im Dateinamen
-anpassen):
+anpassen; `afir-receiver` nur mitstarten, wenn `AFIR_PUSH_TOKEN` gesetzt ist,
+sonst bricht er ab und startet wegen `restart: always` immer wieder neu):
 
 ```bash
 docker compose --env-file ~/docker/afir/secrets/.env stop
 tar -xzf ~/afir-backup-2026-12-01.tar.gz -C /srv/afir
-docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-receiver afir-daily
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-daily
 ```
 
 Danach in den Logs von `afir-daily` prüfen, dass der nächste Lauf ab

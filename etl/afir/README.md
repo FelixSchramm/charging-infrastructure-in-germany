@@ -7,7 +7,7 @@ Die Pipeline verbindet statische Angaben je Ladepunkt mit zeitlich geordneten St
 | `collector/` | Pull-Abruf von Snapshots und Deltas |
 | `receiver/` | HTTP-Push-Empfänger für dynamische Pakete (#96) |
 | `parser/` | Einlesen statischer und dynamischer DATEX-II-Pakete |
-| `etl/afir/*.py` | Tagesaufbereitung (`build_day.py`), Tagesdienst (`daily_runner.py`), Aufbewahrung und Upload der Dashboard-Dateien nach R2 (`publish.py`) |
+| `etl/afir/*.py` | Tagesaufbereitung (`build_day.py`), Tagesdienst (`daily_runner.py`), Aufbewahrung der Rohdaten (`retention.py`), Upload der Dashboard-Dateien nach R2 (`publish.py`) |
 | `deploy/` | Öffentliche Betriebsvorlagen für Collector, Empfänger und Tagesdienst |
 | `tests/fixtures/` | Synthetische Beispiele für Offline-Tests |
 | `docs/` | Feldkataloge und technische Messergebnisse |
