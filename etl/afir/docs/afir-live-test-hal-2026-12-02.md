@@ -56,3 +56,24 @@ Von den 73 dynamischen Paketen erkannten die Parser 41 als Snapshot und 31 als D
 | m8mit | 358 | 357 | 351 von 357 (354 statische Ladepunkte) |
 
 Bei den Tarifen meldete der statische Parser Nettopreise ohne Steuersatz für e-clearing.net. Für diese Preisbestandteile bleibt der Bruttopreis offen. Bei Monta, Ampeco und e-clearing.net übersprang er nicht unterstützte Preisarten.
+
+## Tageswerte für den 2. Dezember
+
+`build_day` hat den Berliner Kalendertag ausschließlich aus dem Gesamtdurchgang in 6 Minuten 34 Sekunden lokal verarbeitet. Als Stammdatenquelle dienten die statischen AFIR-Pakete und für die Kreiszuordnung das lokale VG250-Shapefile. Der optionale Abgleich mit dem BNetzA-Register in R2 war ausgeschaltet. Es erfolgte kein Upload.
+
+| Lokale Ausgabe | Gemessener Umfang |
+|---|---:|
+| Statische Ladepunktzeilen | 202.059, davon 193.012 mit Kreiszuordnung |
+| Ereignisse aus Snapshots / Deltas | 185.788 / 177 |
+| Von der Pipeline erzeugte Lückenereignisse | 386.687 |
+| Ladepunkt-Angebot-Tageszeilen | 197.003 aus 40 dynamischen Angeboten |
+| Unterschiedliche EVSE-IDs in diesen Tageszeilen | 192.978 |
+| Qualitätszeilen | 45, eine je dynamischem Angebot |
+| Kreisaggregate | 1.200 Kombinationen aus Kreis und Leistungsklasse in 400 Kreisen |
+| Betreiberaggregate | 358 |
+
+**Kein Ladepunkt erreichte die Mindestabdeckung von 80 % für die Tagesauswertung.** Im Fetchlog des einmaligen Gesamtdurchgangs zählt nur die Startminute als beobachtet. Der Lauf begann um 04:34:56 Uhr MEZ. Sechs dynamische Pakete trafen noch in dieser Minute ein, die übrigen 67 in der nächsten. Nach Rundung auf ganze Minuten enthielt jede Tageszeile 1.440 unbekannte Minuten und 0 % Abdeckung. Bei sämtlichen Kreis- und Betreiberaggregaten blieben Tagesauslastung und Medianpreis leer.
+
+116.049 Ladepunkt-Angebot-Zeilen enthielten einen zeitgewichteten kWh-Preis. Das belegt, dass die Pipeline Preisfelder aus den Paketen übernimmt. Der kurze Ausschnitt erlaubt keine belastbare Aussage zum typischen Tagespreis oder zur Tagesauslastung.
+
+Von den 42 dynamischen Angeboten mit Daten erzeugten zwei keine Ladepunkt-Tageszeile. Bei **GLS Mobility** enthielt der Endstand 65 Ladepunkte ohne zugeordnete EVSE-ID. Fünf hatten keinen Stammdatentreffer, 60 Treffer hatten keine EVSE-ID. Bei **GP JOULE Connect** lieferte das Paket mit unbekanntem Austauschprotokoll 842 Parserzeilen und null Ereignisse. Für **elu-mobility** entstanden 26 Tageszeilen und für **m8mit** 354. Die Tagesverarbeitung berücksichtigt bei Lücken auch statisch bekannte Punkte, deshalb kann die Zeilenzahl die Anzahl tatsächlich empfangener dynamischer Punktreferenzen übersteigen.
