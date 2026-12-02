@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 90
-current_pr: null
+current_pr: 129
 integration_branch: agents/afir
 issues: [64, 65, 66, 67, 68, 69, 70, 71, 72, 96, 73, 75, 74, 76, 78, 77, 79, 80, 81, 82, 83, 84, 85, 86, 87, 94, 88, 89, 90]
 ---
@@ -44,11 +44,44 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- None. #89 is merged; #90 has not been started.
+- #90 `docs(afir): Doku abschließen und Relay beenden`: PR #129 (`issue-90-afir-docs-final` -> `agents/afir`) is open and ready for review. Docs only (`AGENTS.md`, `etl/afir/README.md`, `etl/afir/deploy/RUNBOOK.md`, `04_documents/data-model.md`, `04_documents/architecture-status.md`, two stale sentences in the root `README.md`); `uv run pytest` (565 passed), `uv run ruff check .`, `uv run black --check etl/afir` are green.
 
 ## Next step
 
-- `WORKER` starts #90 `docs(afir): Doku abschließen und Relay beenden` (last issue in the list) on branch `issue-90-<slug>` from `agents/afir`, opens the PR against `agents/afir` and hands over to `REVIEWER`.
+- `REVIEWER` reviews PR #129 for #90 (the last issue in the list): check the docs against the code (commands, variable names, schemas), merge with `gh pr merge`, close #90 manually and archive the handover. After that the relay has no issue left (`issues` is exhausted) and ends.
+- **Open before #91 (decide, reviewer or Felix):** the Docker image does not contain the district shapefile, see the first entry under "Open questions" for #90. Without a fix `afir_kreis_day.parquet` stays empty on hal and the upload is refused.
+- Everything that only a live run can check is listed in the next section for #91 and #92 (manual, done by Felix).
+
+## Nur live prüfbare Punkte (für #91 und #92)
+
+Der Relay hat alles offline gegen Fixtures und Mocks getestet. Diese Punkte lassen sich nur auf `hal`, gegen die Mobilithek oder gegen R2 prüfen. Quelle jeweils die Issue-Nummer, in der die Annahme entstand. Befehle stehen in `etl/afir/deploy/RUNBOOK.md`.
+
+**Vor und beim Deploy (#91)**
+- [ ] **Kreis-Shapefile im Image** (Blocker, aus dem Code gelesen, #86/#88): Das `Dockerfile` kopiert nur `etl/`, `sites.py` liest `/app/02_data/.../VG250_KRS.shp`. Prüfbefehl im RUNBOOK Abschnitt 3. Fehlt die Datei: `ags`/`kreis`/`bundesland` leer, `afir_kreis_day` leer, Upload wird als "leer" abgelehnt.
+- [ ] `ghcr.io/astral-sh/uv:latest` im `Dockerfile` auf eine feste Version setzen (#66).
+- [ ] Systemzeit per NTP synchron, bevor der Collector startet: die Zeiger-Altersprüfung und TLS brauchen eine richtige Uhr, `hal` hat keine Batterie-RTC (#69).
+- [ ] Zeiger nur mit ETag: `If-None-Match` ohne `If-Modified-Since` ist live nicht geprüft; die API könnte das neueste statt des nächsten Pakets liefern. Beim ersten `--once` prüfen, dass Snapshot und alle Deltas bis 304 kommen und `state/cursor.json` gesetzt wird (#69, #68).
+- [ ] Anteil `limit` und `unavailable` im Abrufprotokoll nach 1 Stunde; Pull schafft bei Tesla etwa 0,4 Pakete/s gegen 1,8 geliefert, deshalb Push (#68, #72, #95).
+- [ ] Dauer je Pull-Request (Testbericht: etwa 2,7 s bei Tesla); falls zu langsam, `requests.Session` für die TLS-Wiederverwendung einführen (#68, nicht blockierend).
+- [ ] Push-Empfänger: Akzeptiert die Mobilithek die Quittung (`putSnapshotDataOutput`, gzip, `text/xml`, `returnStatus = ack`)? Kommen Pakete einzeln oder gebündelt, parallel oder nacheinander, wie viele je Minute, kommt nach dem Umstellen ein Snapshot? Landen Pakete unter `offer_id=unknown`? Herzschlag jede Minute im Abrufprotokoll (#96, #95).
+- [ ] Zugangsdaten `AFIR_R2_*` eintragen, dann `python -m etl.afir.publish --dry-run` (#94).
+- [ ] **Entscheidung:** Lesenden `R2_*`-Token für das BNetzA-Register an `afir-daily` geben (Compose reicht ihn nicht durch). Ohne ihn bleiben `bnetza_*` in `afir_sites` leer und `station_id_bnetza_pct` ist `NULL` (#86, #88).
+- [ ] Vor dem ersten Start von `afir-daily` ältere Tage mit `build_day --date ... --until ...` nachrechnen, sonst kann die Aufbewahrung im selben Lauf nie aufbereitete Rohdaten löschen, die älter als `AFIR_RAW_RETENTION_DAYS` sind (#88).
+- [ ] CPU- und RAM-Limits (Collector und Empfänger je 1 CPU / 512 MB, Tagesdienst 1 CPU / 1 GB) und dass Pi-hole und die übrigen Dienste unverändert laufen (#66, #91).
+- [ ] Datenmenge pro Tag nach 24 Stunden (`du -sh`); Planwert 0,2 GB/Tag (#83).
+
+**Erste Tagesaufbereitung (#92)**
+- [ ] Hat `afir-daily` den Vortag automatisch verarbeitet (Log `Daily run finished`)? Laufzeit und Speicherbedarf von `build_day` mit echten Mengen (über 100.000 Ladepunkte) notieren; 1 GB RAM ist ein geschätzter Startwert, `np.interp` je Angebot und Streaming sind nur mit kleinen Fixtures getestet (#79, #84, #88).
+- [ ] Serving-Dateien in R2 unter `afir/` (Datenstand, Zeilenzahl); die Prüfung lässt kein Schrumpfen zu, ein berechtigter Neuaufbau mit weniger Kreisen verlangt das Löschen des alten R2-Objekts von Hand (#94).
+- [ ] 10 Ladepunkte stichprobenartig gegen die Events prüfen: Minuten, Belegungen (mindestens 30 s), Preise inklusive Netto-zu-Brutto bei EnBW (#79, #80, #81).
+- [ ] Qualitätsbericht (`curated/afir_quality/`): welche Betreiber liefern schlechte Daten; `status_without_master`, `points_without_evse_id`, `station_id_bnetza_pct`, `planned_points`/`removed_points`. Eine Spalte, welcher Belegt-Wert (`charging` oder `occupied`) ein Angebot nutzt, gibt es nicht; bei Bedarf kleine Erweiterung von `stream_facts` (#89).
+- [ ] Statusbild live: Tesla meldet `occupied` statt `charging` und im Snapshot etwa 78 % `unknown`. Wie viele Tesla-Punkte erreichen die 80-%-Abdeckung der Serving-Dateien, und fehlt Tesla dadurch fast ganz in Auslastung und Medianpreis (#76, #87)?
+- [ ] Treffer der BNetzA-Verknüpfung nach Methode je Angebot (Log von `match_bnetza`): EnBW 5.373 von 5.442 Stationen direkt; Tesla über Koordinaten (50 m, Leistungsklasse, Betreiber-Alias) und Mehrdeutigkeiten bei baugleichen 250-kW-Stalls (#86).
+- [ ] Doppelte Pakete: Der Pakethash umfasst den ganzen `messageContainer` inklusive `messageGenerationTimestamp`; ein erneutes Senden wird nur erkannt, wenn die Mobilithek identische Bytes liefert (#77).
+- [ ] Ausfall absichtlich herbeiführen (Collector zwei Stunden stoppen): `reset` im Abrufprotokoll, `gap`-Events, `unknown`-Minuten und Neubeginn beim nächsten Snapshot (#69, #77, #78).
+- [ ] Nach einer Woche: Speicherverbrauch und `AFIR_RAW_RETENTION_DAYS` anpassen; echte Größen in `04_documents/data-model.md` statt `TODO: measure` und die Zeile `afir` in `architecture-status.md` abhaken (#92).
+- [ ] Definition of Done des Epics #60: 14 Tage lückenlos `curated/afir_daily/` mit `coverage_pct` von mindestens 95 % bei den großen Betreibern; Backup von `curated/` und `state/` einmal wiederhergestellt (RUNBOOK Abschnitt 9).
+- [ ] Öffentliche HTTPS-Adresse (Cloudflare Tunnel) bleibt #95; die Dashboard-Seite, die `afir/` aus R2 liest, hat noch kein Issue.
 
 ## Open questions / decisions taken
 
@@ -86,6 +119,7 @@ Updated after every completed Worker and Reviewer session.
 - #88: decisions taken: (1) without `state/last_built_day` only yesterday is built (start of the raw data unknown); a marker that exists but cannot be parsed builds nothing and logs an error. (2) `build_day` already rebuilds the serving files per day, so the runner does not call `build_serving` again. (3) `afir-daily` gets no `R2_*`, so the BNetzA link columns in `afir_sites` stay empty until Felix adds a read-only token (out of scope). (4) 1G RAM is a starting value for #92. **Deploy caveat for #92 (reviewer):** on the first start without a marker the runner sets the marker to yesterday, and `cleanup_raw` in the same run may then delete raw `date=` directories that are older than `AFIR_RAW_RETENTION_DAYS` and were never built. Build older days by hand with `build_day --date ... --until ...` before the first start of `afir-daily` (RUNBOOK section 5).
 - #88: `etl/afir/daily_runner.py` implements `run_once(data_dir, current, *, build_fn, publish_fn, cleanup_fn) -> list[date]`, `run_loop(data_dir, *, now, wait, stop_event, run_fn)`, `RUN_TIME = 03:30`, `build_parser`, `main` (CLI `python -m etl.afir.daily_runner [--data-dir]`, exit `2` on invalid `AFIR_RAW_RETENTION_DAYS`, signal helpers reused from `collector/main.py`); Compose service `afir-daily` (same image, `restart: unless-stopped`, 1 CPU / 1G RAM, data mount only, `AFIR_R2_*`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_CURSOR_MAX_AGE_MIN`). Decisions taken: (1) **Upload and retention run at every run**, also with nothing to build or after a failed day, so a failed upload is retried at the next run without extra state; any `Exception` from `publish_fn`/`cleanup_fn` is only logged. (2) **No marker, no history:** without `state/last_built_day` only yesterday is built (start of raw data unknown); older days by hand with `build_day`. (3) **Unreadable marker** (file exists, `read_last_built_day` returns `None`) builds nothing and logs an error, so a damaged file cannot hide a gap. (4) **No extra `build_serving`:** `build_day` already rebuilds the serving files per day. (5) **Wait time computed in UTC** (same-zone aware datetimes would subtract as wall clock across the DST switch); 03:30 never lies in the switch hour. (6) **1G RAM** is a guess, to be checked in #92. Open question for Felix: `sites.py` (#86) reads the BNetzA register through `R2_*` (not `AFIR_R2_*`); the `afir-daily` service does not pass `R2_*`, so `bnetza_*` columns in `afir_sites` stay empty on hal until a read-only token is added to the Compose service. Out of scope for #88. Tests: `etl/afir/tests/test_daily_runner.py` (30 tests, fakes only). Docs: `etl/afir/README.md` section "Tagesdienst", `etl/afir/deploy/RUNBOOK.md` section 5. PR #127.
 - #89: static and dynamic offers have different `offer_id`s, so the static-side columns are attached to a dynamic offer through `refill_point_idg` (see above); `status_without_master` (no master row) and `points_without_evse_id` (master row without EVSE-ID) are disjoint. `station_id_bnetza_pct` = share of matched points with `match_method = station_id`, null without a register (offline run). `planned_points`/`removed_points` = distinct points with that raw status in the day's events or the carry-in. `limit_unavailable_pct` and `minutes_since_data` come from the fetch log (pull runs with `kind != stat`; last run or push heartbeat with stored packages; null without runs or data). Offers without any `afir_daily` row rank first (`n/a`) in the "worst coverage" log line. Open point: the status README (#76) had promised a per-offer "which occupied value is used" column; it is not in the #89 specification, so it was not added and the README sentence now points to `raw_status` in `afir_events`. Say so if the column should be added (a small extension of `stream_facts`). The quality file stays local and is not uploaded to R2 (`publish_serving` only ships the two serving files).
+- #90: docs only, no code. Decisions taken: (1) **Docker image lacks the shapefile (not fixed):** found by reading `Dockerfile`, `Dockerfile.dockerignore` and `sites.py`; fixing it needs a `COPY` of `VG250_KRS.*` (about 8 MB) plus an allow-list entry in `Dockerfile.dockerignore`, which the issue does not ask for and which cannot be built here. Documented with a check command in `RUNBOOK.md` section 3 and in `etl/afir/README.md`; remove those two notes when the Dockerfile is fixed. (2) `RUNBOOK.md` section 3 no longer recommends a bare `docker compose up -d` for collector and receiver because it would also start `afir-daily` before older days are built (data-loss risk through retention, see the list above). (3) `data-model.md` corrected: `afir_events` has one file per Berlin day inside the month partition (not one rewritten month partition), `afir_quality` added, sizes stay `TODO: measure (#92)`. (4) `architecture-status.md`: the `afir` row boxes stay unchecked until the first live day is verified; new section "AFIR pipeline (epic #60)" lists the manual steps. (5) Two sentences in the root `README.md` ("being prepared", "reserved") were stale and were corrected so that the docs agree. (6) Not touched: `04_documents/afir-testbericht-2026-11-30.md` and `04_documents/afir-enbw-datenfelder-2026-12-01.md` differ from the copies in `etl/afir/docs/` (the location `AGENTS.md` names); decide which copy is canonical and delete the other.
 
 ## Known pitfalls
 
