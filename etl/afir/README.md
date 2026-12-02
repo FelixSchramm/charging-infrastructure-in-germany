@@ -394,6 +394,25 @@ Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `price_kwh_min`, `price_kwh_m
 - **Leere Bestände:** Fehlen `curated/afir_daily/` oder `curated/afir_sites/` oder sind sie leer, schreibt `build_serving` gültige leere ZSTD-Parquet-Dateien mit den Zielschemata; ungültige oder fremde Verzeichnisse sowie Symlinks werden ignoriert.
 - **Ältere Schemata und Speicher:** Beide Bestände werden mit `union_by_name=true` gelesen, damit Partitionen aus der Zeit vor einer Schemaerweiterung (z. B. `afir_sites` vor #86 ohne `ags`) als `NULL`-Spalten einfließen, statt den Lauf abzubrechen. Überschreitet DuckDB sein Speicherlimit, lagert es nach `<data_dir>/.staging/write-*/duckdb_tmp` aus (nicht ins Arbeitsverzeichnis, das im Container nicht beschreibbar ist); das Verzeichnis wird danach gelöscht.
 
+## Upload nach R2 (`publish.py`)
+
+`publish.py` lädt die beiden Serving-Dateien aus `<AFIR_DATA_DIR>/serving/` (#87) nach Cloudflare R2, damit das Dashboard auf Streamlit Cloud sie lesen kann (#94). Rohdaten und `curated/` bleiben auf `hal`. Aufruf über `python -m etl.afir.publish [--dry-run] [--data-dir <Pfad>]`; der Tagesdienst (#88) ruft `publish_serving` einmal nach allen nachgeholten Tagen auf. `build_day` lädt bewusst nichts hoch, damit ein Nachholen über mehrere Tage nicht je Tag hochlädt und ein fehlgeschlagener Upload `state/last_built_day` nicht blockiert.
+
+| Symbol | Zweck |
+|---|---|
+| `publish_serving(serving_dir, prefix="afir/", *, dry_run=False)` | prüft beide Dateien gegen die aktuellen R2-Objekte und lädt sie danach als `afir/afir_kreis_day.parquet` und `afir/afir_operator_day.parquet` hoch; liefert die hochgeladenen Objektschlüssel (leer bei Überspringen und `dry_run`) |
+| `main(argv)` | CLI: Exit-Code `0` bei Erfolg oder übersprungenem Upload, `1` bei fehlgeschlagener Prüfung oder fehlgeschlagenem Upload, `2` bei ungültiger Konfiguration |
+
+**Zugangsdaten:** `AFIR_R2_ENDPOINT`, `AFIR_R2_BUCKET`, `AFIR_R2_ACCESS_KEY_ID`, `AFIR_R2_SECRET_ACCESS_KEY` (Vorlage: [`deploy/.env.example`](deploy/.env.example), ohne Werte). Das sind eigene Variablen, nicht die `R2_*` der GitHub-Workflows; sie laufen über `env_prefix="AFIR_R2"` durch `etl/r2_storage.py`.
+
+**Regeln:**
+
+- **Ohne Bucket kein Upload:** Ist `AFIR_R2_BUCKET` nicht gesetzt oder leer, überspringt `publish_serving` den Upload mit einem Log-Hinweis und ohne Fehler (Tests, Betrieb vor der Freigabe). Fehlt bei gesetztem Bucket eine der anderen drei Variablen, wirft es `ConfigError` mit den Namen.
+- **Erst prüfen, dann überschreiben:** Beide Dateien werden gegen ihre aktuellen R2-Objekte geprüft, bevor eine hochgeladen wird (`check_plausible` aus `etl/r2_storage.py`). Eine neue Datei darf nicht leer sein und nicht weniger **Tage** (`date`) und nicht weniger **Kreise** (`ags`, bei der Betreiberdatei `operator_id`) enthalten als die alte. Anders als die 90 %-Toleranz der Ladepunkt-Datei gilt hier keine Toleranz, weil die Dateien die gesamte Historie enthalten und nur wachsen. Schlägt eine Prüfung fehl, wirft die Funktion `ValueError` und lädt nichts hoch; die alten Objekte bleiben. Gibt es noch kein Objekt, entfällt der Vergleich, die Datei darf aber nicht leer sein.
+- **Datenstand:** Das Objekt-Metadatum `datenstand` ist der letzte Tag (`date`) in der jeweiligen Datei als `YYYY-MM-DD`, wie bei der Ladepunkt-Datei.
+- **Feste Objektnamen:** `prefix` (mit abschließendem `/`) plus Dateiname; ein Upload ersetzt das alte Objekt, es sammeln sich keine Versionen an. R2 bekommt die Dateien über pandas neu serialisiert; die Spaltentypen (`date32`, `int32`, `float64`) bleiben erhalten, die Kompression ist Snappy statt ZSTD.
+- **`--dry-run`:** liest die R2-Objekte und führt alle Prüfungen aus, lädt aber nichts hoch und loggt je Datei Schlüssel, Zeilenzahl und `datenstand`. Ein fehlschlagender Vergleich bricht auch hier ab.
+
 ## Aufbewahrung der Rohdaten (`retention.py`)
 
 Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). `retention.py` löscht alte Rohdatenpartitionen nach der Aufbereitung; `curated/`, `serving/` und `state/` werden nie automatisch gelöscht. Aufruf über `python -m etl.afir.retention [--dry-run] [--data-dir <Pfad>]` sowie automatisch am Ende jedes Tageslaufs (#88).
