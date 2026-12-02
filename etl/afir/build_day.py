@@ -24,8 +24,10 @@ Raspberry Pi:
    compute daily minutes, occupancy, and prices (#79-#81).
 5. Enrich ``afir_sites`` with district (AGS) and BNetzA register links (#86),
    write ``curated/afir_events/``, ``curated/afir_daily/``,
-   ``curated/afir_sites/`` (#85), and ``state/afir_state/`` (#82), then
-   advance ``state/last_built_day`` only after every output has been written.
+   ``curated/afir_sites/`` (#85), and ``state/afir_state/`` (#82), rebuild
+   ``serving/afir_kreis_day.parquet`` and ``serving/afir_operator_day.parquet``
+   (#87), then advance ``state/last_built_day`` only after every output has
+   been written.
 """
 
 from __future__ import annotations
@@ -84,6 +86,7 @@ from etl.afir.retention import (
     _iter_offer_dirs,
     read_last_built_day,
 )
+from etl.afir.serving import build_serving
 from etl.afir.sites import enrich_sites, load_bnetza_register
 
 __all__ = [
@@ -136,6 +139,9 @@ class DaySummary:
     :param daily_path: written ``afir_daily`` Parquet file path
     :param state_path: written ``afir_state`` Parquet file path
     :param sites_path: written ``afir_sites`` Parquet file path
+    :param kreis_serving_path: written ``serving/afir_kreis_day.parquet`` path
+    :param operator_serving_path: written ``serving/afir_operator_day.parquet``
+        path
     """
 
     day: date
@@ -150,6 +156,8 @@ class DaySummary:
     daily_path: Path
     state_path: Path
     sites_path: Path
+    kreis_serving_path: Path
+    operator_serving_path: Path
 
 
 @dataclass
@@ -641,7 +649,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
 
     Processes dynamic offers one by one while streaming raw packages and event
     row groups to disk, then publishes ``afir_events``, ``afir_daily``,
-    ``afir_state``, ``afir_sites``, and finally ``state/last_built_day``.
+    ``afir_state``, ``afir_sites``, the full-history serving tables (#87), and
+    finally ``state/last_built_day``.
 
     :param day: ``Europe/Berlin`` calendar day (``date`` or ISO ``YYYY-MM-DD``)
     :param data_dir: private pipeline data directory (``AFIR_DATA_DIR``)
@@ -772,6 +781,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     daily_path = write_daily(all_daily, base_dir, partition_day)
     state_path = write_state(all_carry_out, base_dir, partition_day)
     sites_path = write_sites(enriched_sites, base_dir, partition_day)
+    serving_result = build_serving(base_dir)
     _write_last_built_day(base_dir, partition_day)
 
     mean_coverage = (
@@ -791,6 +801,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
         daily_path=daily_path,
         state_path=state_path,
         sites_path=sites_path,
+        kreis_serving_path=serving_result.kreis_path,
+        operator_serving_path=serving_result.operator_path,
     )
     coverage_text = f"{mean_coverage:.2f}%" if mean_coverage is not None else "n/a"
     logger.info(

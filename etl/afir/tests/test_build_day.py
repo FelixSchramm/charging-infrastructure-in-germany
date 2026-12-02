@@ -25,6 +25,7 @@ from etl.afir.coverage import day_bounds_utc
 from etl.afir.events import EVENT_COLUMNS
 from etl.afir.output import DAILY_SCHEMA, SITES_SCHEMA, STATE_SCHEMA
 from etl.afir.retention import read_last_built_day
+from etl.afir.serving import KREIS_DAY_SCHEMA, OPERATOR_DAY_SCHEMA
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1301,3 +1302,28 @@ def test_build_day_continues_with_ags_when_r2_unavailable(
     assert sites["bnetza_ladepunkt_id"].isna().all()
     assert sites["match_method"].isna().all()
     assert sites["match_distance_m"].isna().all()
+
+
+def test_build_day_writes_serving_files_and_protects_last_built_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """``build_day`` updates serving aggregates and aborts watermark on failure."""
+    _seed_two_day_fixtures(tmp_path)
+
+    s1 = build_day(DAY1, tmp_path)
+    assert s1.kreis_serving_path == tmp_path / "serving" / "afir_kreis_day.parquet"
+    assert (
+        s1.operator_serving_path == tmp_path / "serving" / "afir_operator_day.parquet"
+    )
+    assert pq.read_schema(s1.kreis_serving_path).equals(KREIS_DAY_SCHEMA)
+    assert pq.read_schema(s1.operator_serving_path).equals(OPERATOR_DAY_SCHEMA)
+
+    def fail_build_serving(*args, **kwargs):
+        """Simulate a disk failure while rebuilding serving files."""
+        raise OSError("serving disk full")
+
+    monkeypatch.setattr(build_day_mod, "build_serving", fail_build_serving)
+    with pytest.raises(OSError, match="serving disk full"):
+        build_day(DAY2, tmp_path)
+
+    assert read_last_built_day(tmp_path) == DAY1
