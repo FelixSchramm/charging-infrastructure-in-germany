@@ -110,6 +110,7 @@ def rec(tmp_path: Path) -> Recorder:
 
 
 def test_nothing_to_do_still_publishes_and_cleans_up(rec: Recorder) -> None:
+    """An up-to-date marker builds nothing but still uploads and cleans up once."""
     _write_marker(rec.data_dir, YESTERDAY)
 
     assert rec.run() == []
@@ -120,6 +121,7 @@ def test_nothing_to_do_still_publishes_and_cleans_up(rec: Recorder) -> None:
 
 
 def test_one_missing_day_is_built(rec: Recorder) -> None:
+    """One missing day is built, uploaded once and advances the marker."""
     _write_marker(rec.data_dir, YESTERDAY - timedelta(days=1))
 
     assert rec.run() == [YESTERDAY]
@@ -129,6 +131,7 @@ def test_one_missing_day_is_built(rec: Recorder) -> None:
 
 
 def test_three_missing_days_are_built_in_order_with_one_upload(rec: Recorder) -> None:
+    """Three missing days are built oldest first with a single upload."""
     _write_marker(rec.data_dir, YESTERDAY - timedelta(days=3))
 
     built = rec.run()
@@ -142,6 +145,7 @@ def test_three_missing_days_are_built_in_order_with_one_upload(rec: Recorder) ->
 def test_failed_day_stops_catch_up_and_is_retried(
     rec: Recorder, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A failing day stops the catch-up and is the first day of the next run."""
     first = YESTERDAY - timedelta(days=2)
     _write_marker(rec.data_dir, first - timedelta(days=1))
     rec.fail_on = first + timedelta(days=1)
@@ -173,6 +177,7 @@ def test_failed_day_stops_catch_up_and_is_retried(
 def test_failed_upload_does_not_stop_the_run_and_is_retried(
     rec: Recorder, caplog: pytest.LogCaptureFixture, error: Exception
 ) -> None:
+    """An upload error is logged, keeps the marker and is retried next run."""
     _write_marker(rec.data_dir, YESTERDAY - timedelta(days=1))
     rec.publish_error = error
 
@@ -193,6 +198,7 @@ def test_failed_upload_does_not_stop_the_run_and_is_retried(
 def test_failed_retention_is_logged_and_does_not_raise(
     rec: Recorder, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A retention error is logged and does not escape ``run_once``."""
     _write_marker(rec.data_dir, YESTERDAY)
     rec.cleanup_error = OSError("disk")
 
@@ -203,6 +209,7 @@ def test_failed_retention_is_logged_and_does_not_raise(
 
 
 def test_first_start_without_marker_builds_only_yesterday(rec: Recorder) -> None:
+    """Without a marker only yesterday is built."""
     assert rec.run() == [YESTERDAY]
 
 
@@ -210,6 +217,7 @@ def test_first_start_without_marker_builds_only_yesterday(rec: Recorder) -> None
 def test_unreadable_marker_builds_nothing(
     rec: Recorder, caplog: pytest.LogCaptureFixture, content: str
 ) -> None:
+    """A marker that exists but cannot be parsed builds nothing."""
     _write_marker(rec.data_dir, content)
 
     with caplog.at_level(logging.ERROR):
@@ -221,12 +229,14 @@ def test_unreadable_marker_builds_nothing(
 
 
 def test_marker_ahead_of_yesterday_builds_nothing(rec: Recorder) -> None:
+    """A marker newer than yesterday leaves nothing to build."""
     _write_marker(rec.data_dir, TODAY.date() + timedelta(days=5))
 
     assert rec.run() == []
 
 
 def test_yesterday_is_taken_in_berlin_time(rec: Recorder) -> None:
+    """Yesterday is derived from the Berlin date, not the UTC date."""
     # 23:30 UTC on 1 December is already 00:30 on 2 December in Berlin.
     now = datetime(2026, 12, 1, 23, 30, tzinfo=timezone.utc)
     _write_marker(rec.data_dir, date(2026, 11, 29))
@@ -237,6 +247,7 @@ def test_yesterday_is_taken_in_berlin_time(rec: Recorder) -> None:
 def test_default_publish_and_cleanup_run_without_r2_and_raw_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The real upload and retention are no-ops without R2 and raw data."""
     monkeypatch.delenv("AFIR_R2_BUCKET", raising=False)
     _write_marker(tmp_path, YESTERDAY)
 
@@ -262,6 +273,7 @@ def test_default_publish_and_cleanup_run_without_r2_and_raw_data(
     ],
 )
 def test_seconds_until_next_run(current: datetime, expected_hours: float) -> None:
+    """The wait until 03:30 Berlin is computed in UTC, incl. DST days."""
     assert _seconds_until_next_run(current) == pytest.approx(expected_hours * HOUR)
 
 
@@ -300,6 +312,7 @@ def _loop_with_fake_clock(
 
 
 def test_loop_runs_at_start_then_at_0330_across_dst_switch() -> None:
+    """The loop runs at start and then at 03:30 across the spring switch."""
     start = datetime(2026, 3, 28, 12, 0, tzinfo=BERLIN_TZ)
 
     run_times, delays = _loop_with_fake_clock(start, runs=3)
@@ -315,6 +328,7 @@ def test_loop_runs_at_start_then_at_0330_across_dst_switch() -> None:
 
 
 def test_loop_stops_after_a_shutdown_signal_during_the_run() -> None:
+    """A shutdown signal during a run ends the loop without waiting."""
     run_times, delays = _loop_with_fake_clock(TODAY, runs=1)
 
     assert len(run_times) == 1
@@ -322,6 +336,7 @@ def test_loop_stops_after_a_shutdown_signal_during_the_run() -> None:
 
 
 def test_loop_uses_stop_event_wait_by_default() -> None:
+    """Without ``wait`` the loop sleeps on the stop event."""
     stop = threading.Event()
     calls: list[datetime] = []
 
@@ -337,6 +352,7 @@ def test_loop_uses_stop_event_wait_by_default() -> None:
 def test_main_rejects_invalid_retention_days(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """``main`` exits with 2 on an invalid ``AFIR_RAW_RETENTION_DAYS``."""
     monkeypatch.setenv("AFIR_RAW_RETENTION_DAYS", "0")
 
     with caplog.at_level(logging.ERROR):
@@ -348,6 +364,7 @@ def test_main_rejects_invalid_retention_days(
 def test_main_runs_the_loop_with_the_resolved_data_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """``main`` passes ``AFIR_DATA_DIR`` to the loop and exits with 0."""
     seen: list[Path] = []
     monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
     monkeypatch.setenv("AFIR_DATA_DIR", str(tmp_path))
