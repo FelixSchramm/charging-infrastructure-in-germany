@@ -20,6 +20,13 @@ Lese-Token. Beide gelten nur für diesen einen Bucket.
 Lokal: `.env` mit denselben Variablen anlegen (steht in `.gitignore`) und mit
 `uv run --env-file .env ...` starten.
 
+Die AFIR-Pipeline auf `hal` (`etl/afir/publish.py`) nutzt eigene Variablen
+`AFIR_R2_ENDPOINT`, `AFIR_R2_BUCKET`, `AFIR_R2_ACCESS_KEY_ID` und
+`AFIR_R2_SECRET_ACCESS_KEY`. `_client`, `read_parquet` und `write_parquet` nehmen dafür
+den optionalen Parameter `env_prefix` (Standard `R2`); bestehende Aufrufer ändern sich
+nicht. Die Prüfung steckt in `check_plausible(df, key, df_previous, count_column,
+min_keep_ratio)`, die auch einzeln aufgerufen werden kann.
+
 ## Lösch- und Überschreibkonzept
 
 - **Feste Objektnamen.** Jeder Datensatz hat genau einen Schlüssel
