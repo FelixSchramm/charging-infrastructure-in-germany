@@ -24,10 +24,11 @@ Raspberry Pi:
    compute daily minutes, occupancy, and prices (#79-#81).
 5. Enrich ``afir_sites`` with district (AGS) and BNetzA register links (#86),
    write ``curated/afir_events/``, ``curated/afir_daily/``,
-   ``curated/afir_sites/`` (#85), and ``state/afir_state/`` (#82), rebuild
-   ``serving/afir_kreis_day.parquet`` and ``serving/afir_operator_day.parquet``
-   (#87), then advance ``state/last_built_day`` only after every output has
-   been written.
+   ``curated/afir_sites/`` (#85), ``curated/afir_quality/`` (#89), and
+   ``state/afir_state/`` (#82), rebuild ``serving/afir_kreis_day.parquet`` and
+   ``serving/afir_operator_day.parquet`` (#87), then advance
+   ``state/last_built_day`` only after every output has been written and log
+   the offers with the worst coverage.
 """
 
 from __future__ import annotations
@@ -80,6 +81,12 @@ from etl.afir.parser.parse_static import (
     parse_static,
 )
 from etl.afir.prices import daily_prices
+from etl.afir.quality import (
+    build_quality,
+    log_worst_offers,
+    stream_facts,
+    write_quality,
+)
 from etl.afir.retention import (
     LAST_BUILT_DAY_FILE,
     _iter_date_dirs,
@@ -142,6 +149,7 @@ class DaySummary:
     :param kreis_serving_path: written ``serving/afir_kreis_day.parquet`` path
     :param operator_serving_path: written ``serving/afir_operator_day.parquet``
         path
+    :param quality_path: written ``afir_quality`` Parquet file path
     """
 
     day: date
@@ -158,6 +166,7 @@ class DaySummary:
     sites_path: Path
     kreis_serving_path: Path
     operator_serving_path: Path
+    quality_path: Path
 
 
 @dataclass
@@ -649,8 +658,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
 
     Processes dynamic offers one by one while streaming raw packages and event
     row groups to disk, then publishes ``afir_events``, ``afir_daily``,
-    ``afir_state``, ``afir_sites``, the full-history serving tables (#87), and
-    finally ``state/last_built_day``.
+    ``afir_state``, ``afir_sites``, ``afir_quality`` (#89), the full-history
+    serving tables (#87), and finally ``state/last_built_day``.
 
     :param day: ``Europe/Berlin`` calendar day (``date`` or ISO ``YYYY-MM-DD``)
     :param data_dir: private pipeline data directory (``AFIR_DATA_DIR``)
@@ -681,7 +690,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     day_minutes = int((end_utc - start_utc).total_seconds()) // 60
     fetchlog_offers = set(alive_df["offer_id"]) if not alive_df.empty else set()
 
-    stats = _PackageStats()
+    stats_by_offer: dict[str, _PackageStats] = {}
+    quality_facts: dict[str, dict[str, int]] = {}
     events_count = 0
     daily_frames: list[pd.DataFrame] = []
     carry_frames: list[pd.DataFrame] = []
@@ -710,8 +720,9 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
                 else:
                     offer_gaps = gaps_df.loc[gaps_df["offer_id"] == offer_id]
 
+                offer_stats = stats_by_offer[offer_id] = _PackageStats()
                 packages = _iter_dynamic_packages(
-                    hour_files, offer_id, start_utc, end_utc, stats
+                    hour_files, offer_id, start_utc, end_utc, offer_stats
                 )
                 offer_events, offer_carry_out = build_events(
                     packages,
@@ -729,6 +740,13 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
                     )
                     writer.write_table(events_table)
                     events_count += len(offer_events)
+
+                quality_facts[offer_id] = stream_facts(
+                    offer_events,
+                    offer_carry_in,
+                    offer_stats.snapshots,
+                    offer_stats.deltas,
+                )
 
                 offer_minutes = state_minutes(
                     offer_events, offer_carry_in, offer_alive, partition_day
@@ -781,6 +799,10 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     daily_path = write_daily(all_daily, base_dir, partition_day)
     state_path = write_state(all_carry_out, base_dir, partition_day)
     sites_path = write_sites(enriched_sites, base_dir, partition_day)
+    quality = build_quality(
+        partition_day, quality_facts, all_daily, all_carry_out, enriched_sites, fetchlog
+    )
+    quality_path = write_quality(quality, base_dir, partition_day)
     serving_result = build_serving(base_dir)
     _write_last_built_day(base_dir, partition_day)
 
@@ -791,9 +813,9 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     summary = DaySummary(
         day=partition_day,
         evse_count=len(all_daily),
-        packages_total=stats.total,
-        snapshots=stats.snapshots,
-        deltas=stats.deltas,
+        packages_total=sum(item.total for item in stats_by_offer.values()),
+        snapshots=sum(item.snapshots for item in stats_by_offer.values()),
+        deltas=sum(item.deltas for item in stats_by_offer.values()),
         events_count=events_count,
         mean_coverage_pct=mean_coverage,
         duration_seconds=duration,
@@ -803,6 +825,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
         sites_path=sites_path,
         kreis_serving_path=serving_result.kreis_path,
         operator_serving_path=serving_result.operator_path,
+        quality_path=quality_path,
     )
     coverage_text = f"{mean_coverage:.2f}%" if mean_coverage is not None else "n/a"
     logger.info(
@@ -818,6 +841,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
         coverage_text,
         summary.duration_seconds,
     )
+    log_worst_offers(quality)
     return summary
 
 
