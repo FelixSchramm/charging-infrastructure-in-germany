@@ -679,6 +679,21 @@ aufbereiteten Tag fehlt `curated/`, dann nur `state` angeben):
 tar -czf ~/afir-backup-$(date +%F).tar.gz -C /srv/afir state curated
 ```
 
+So wird eine Sicherung zurückgespielt (Dienste vorher anhalten, damit nichts
+in die Ordner schreibt; `tar -xzf` packt `state/` und `curated/` zurück nach
+`/srv/afir` und überschreibt gleichnamige Dateien; das Datum im Dateinamen
+anpassen):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env stop
+tar -xzf ~/afir-backup-2026-12-01.tar.gz -C /srv/afir
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-receiver afir-daily
+```
+
+Danach in den Logs von `afir-daily` prüfen, dass der nächste Lauf ab
+`state/last_built_day` + 1 fortsetzt. Die Rücksicherung gilt erst als geübt,
+wenn sie einmal vollständig durchgespielt wurde (Epic #60).
+
 Zusätzlich eine sichere Kopie von `~/docker/afir/secrets/` außerhalb von `hal`
 aufbewahren, damit bei einem SD-Karten-Defekt Zertifikat, `.env` und
 `subscriptions.json` sofort wiederherstellbar sind.

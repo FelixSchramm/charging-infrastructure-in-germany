@@ -65,11 +65,11 @@ The project follows a clear and professional folder structure for organization a
 | KBA EV stock | [`etl/kba/update_kba_data.py`](etl/kba/update_kba_data.py) | [5 May at 06:00 UTC](.github/workflows/update_kba_data.yml) |
 | OBELIS charging sessions | [`etl/obelis/process_obelis_ladevorgaenge.py`](etl/obelis/process_obelis_ladevorgaenge.py) | Local run after placing the download in `02_data/01_original_data/` |
 
-The [AFIR pipeline](etl/afir/README.md) is being prepared for local operation. Its field reports and public deployment templates live alongside the source.
+The [AFIR pipeline](etl/afir/README.md) fetches and processes the Mobilithek data on a Raspberry Pi. Its field reports, public deployment templates and [runbook](etl/afir/deploy/RUNBOOK.md) live alongside the source.
 
 Both BNetzA pipelines assign district codes (AGS) via the VG250 shapefile and
 overwrite `bnetza/combined_ladestation_ladepunkt.parquet` in the Cloudflare R2 bucket `charging-infrastructure`, with
-the data date as object metadata. KBA overwrites `kba/kba_ev_bestand.parquet` there. `afir/` is reserved for the AFIR pipeline (epic #60).
+the data date as object metadata. KBA overwrites `kba/kba_ev_bestand.parquet` there. `afir/` is where the AFIR pipeline on the Raspberry Pi uploads its two serving files (`afir_kreis_day.parquet`, `afir_operator_day.parquet`) once a day (epic #60).
 An upload only happens if the new data passes the plausibility checks (see
 [`etl/r2_storage.md`](etl/r2_storage.md)).
 

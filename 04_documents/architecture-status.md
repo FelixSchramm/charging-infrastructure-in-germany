@@ -8,9 +8,11 @@ Tracks implementation progress of the target architecture described in
 **Update this file whenever a step below is completed.** That is what keeps it authoritative.
 Don't duplicate research results here — link to [open-questions.md](open-questions.md) instead.
 
-- **Last updated:** 2026-12-01
+- **Last updated:** 2026-12-02
 - **Overall status:** Interim step — parquet files moved from Git to R2 (flat object keys,
-  overwrite on every run, see `etl/r2_storage.md`). The layered model is not started.
+  overwrite on every run, see `etl/r2_storage.md`). The layered model is not started for the
+  GitHub-Actions datasets. The AFIR pipeline is the exception: code complete on hal, but not yet
+  running live (see [AFIR pipeline](#afir-pipeline-epic-60)).
 
 ## Definition of done
 
@@ -57,7 +59,25 @@ the write pattern matches [data-model.md](data-model.md).
 | `weather` | [ ] | [ ] | [ ] | |
 | `municipalities` | [ ] | [ ] | [ ] | |
 | `ev_stock` | [ ] | [ ] | [ ] | since 2026-11-30 one flat R2 object instead of Git |
-| `afir` | [ ] | [ ] | [ ] | on hal, not R2: `raw/` and `curated/` stay local, only serving files go to R2 `afir/` ([ADR deviation](adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi)); docs in place (#64), pipeline built in epic #60 |
+| `afir` | [ ] | [ ] | [ ] | on hal, not R2: `raw/` and `curated/` stay local, only serving files go to R2 `afir/` ([ADR deviation](adr/0001-data-storage-and-query-layer.md#deviation-afir-on-the-raspberry-pi)); code for all three layers is merged (epic #60, offline tests only), boxes stay open until the first live day is verified (#91, #92) |
+
+## AFIR pipeline (epic #60)
+
+Status of the pipeline on the Raspberry Pi "hal" (see [data-model.md](data-model.md) for the
+datasets and `etl/afir/README.md` for the modules). The relay built and tested everything
+offline against synthetic fixtures; the remaining steps need hal, the Mobilithek or R2 and are
+done by hand (label `manual`).
+
+- [x] Collector (pull), push receiver, DATEX II parsers, status classes, coverage, events,
+      daily values, prices, sites, quality report, serving files, upload to R2, raw
+      retention, daily service and runbook — merged on `agents/afir` (issues #64-#90, #94, #96)
+- [ ] Collector and daily service deployed on hal, first live test (#91)
+- [ ] Public HTTPS address for push and push test with one dynamic subscription (#95)
+- [ ] First daily aggregation checked, real sizes entered in [data-model.md](data-model.md) (#92)
+- [ ] 14 days of gap-free `curated/afir_daily/` on hal, backup of `curated/` and `state/`
+      restored once (epic #60, definition of done)
+- [ ] Dashboard section reading the `afir/` objects from R2 — no issue yet; the app does not
+      read them today
 
 ## Phase 3 — App changes
 
