@@ -1,8 +1,7 @@
 # AFIR Runbook (`hal` / Raspberry Pi OS)
 
 Schritt-für-Schritt-Anleitung für die Einrichtung und den laufenden Betrieb der
-AFIR-Pipeline auf `hal` (Raspberry Pi OS 64-Bit mit Docker Compose). Der
-Abschnitt zum Tagesdienst (`afir-daily`) wird in #88 ergänzt.
+AFIR-Pipeline auf `hal` (Raspberry Pi OS 64-Bit mit Docker Compose).
 
 Private Zugangsdaten und Rohdaten liegen immer **außerhalb** des
 Git-Repositories:
@@ -382,11 +381,98 @@ tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 
 ---
 
-## 5. Speicher im Blick behalten
+## 5. Tagesdienst (`afir-daily`)
+
+Der Dienst `afir-daily` rechnet die Rohdaten jeden Morgen zu Tageswerten
+zusammen. Er läuft dauerhaft und arbeitet beim Start und danach täglich um
+03:30 Uhr (Europe/Berlin, auch bei Sommer- und Winterzeit) drei Schritte ab:
+
+1. Alle Tage ab `state/last_built_day` + 1 bis gestern werden nacheinander mit
+   `build_day` aufbereitet (Nachholfunktion nach Strom- oder Netzausfall).
+2. Danach werden die beiden Serving-Dateien **einmal** nach R2 hochgeladen
+   (auch wenn mehrere Tage nachgeholt wurden).
+3. Zuletzt löscht die Aufbewahrung alte, schon aufbereitete Rohdaten
+   (`AFIR_RAW_RETENTION_DAYS`, Standard 14 Tage).
+
+### Starten
+
+Image bauen und den Dienst im Hintergrund starten (`up -d --build` baut das
+Image neu, falls sich der Code geändert hat, und startet nur `afir-daily`;
+nach einem Neustart von `hal` läuft er von selbst wieder an):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d --build afir-daily
+```
+
+Die Logs ansehen (`logs -f` zeigt neue Einträge live; mit `Strg+C` beendest du
+nur die Anzeige):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env logs -f afir-daily
+```
+
+Nach einem Lauf steht am Ende `Daily run finished: built N day(s) [...]`. Der
+Dienst braucht kein Zertifikat; er liest nur das Datenverzeichnis und die
+`AFIR_R2_*`-Variablen. Beim ersten Start ohne `state/last_built_day` wird nur
+der gestrige Tag aufbereitet. Ältere Tage vorher von Hand nachrechnen (siehe
+unten), damit die Reihe lückenlos beginnt.
+
+### Fehler und Wiederholung
+
+- **Ein Tag schlägt fehl:** Das Log enthält `Build of YYYY-MM-DD failed` samt
+  Fehlermeldung. Der Dienst überspringt den Tag nicht, sondern bricht das
+  Nachholen ab und versucht es beim nächsten Termin um 03:30 Uhr erneut.
+  `state/last_built_day` bleibt auf dem letzten fertigen Tag.
+- **Der Upload schlägt fehl:** Das Log enthält `Serving upload failed`. Der
+  Dienst läuft weiter und `state/last_built_day` ist unberührt; der Upload wird
+  bei jedem Lauf erneut versucht. Zur Meldung `leer` kommt es, solange noch
+  kein Tag aufbereitet wurde. Zu wenige Tage oder Kreise gegenüber dem alten
+  R2-Objekt lösen ebenfalls einen Abbruch aus (Plausibilitätsprüfung, #94); das
+  alte Objekt bleibt dann erhalten.
+- **Ohne `AFIR_R2_BUCKET`:** Der Upload wird übersprungen (Log-Hinweis, kein
+  Fehler). Ist der Bucket gesetzt, aber eine andere `AFIR_R2_*`-Variable leer,
+  steht deren Name im Log.
+- **Ungültiges `AFIR_RAW_RETENTION_DAYS`:** Der Dienst beendet sich sofort mit
+  Exit-Code 2 und einer Fehlermeldung im Log.
+- **`Cannot read .../state/last_built_day`:** Die Marke ist beschädigt. Der Dienst
+  rechnet dann nichts, damit keine Lücke unbemerkt bleibt. Den Inhalt prüfen
+  (`cat /srv/afir/state/last_built_day`, erwartet wird ein Datum wie
+  `2026-12-01`) und die Datei korrigieren.
+
+### Sofort nachrechnen oder hochladen
+
+Einen Zeitraum von Hand aufbereiten (`run --rm` startet einen einmaligen
+Container mit denselben Einstellungen wie `afir-daily`; `--date` ist der erste,
+`--until` der letzte Tag):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
+  python -m etl.afir.build_day --date 2026-11-28 --until 2026-12-01
+```
+
+Den Upload ohne Aufbereitung prüfen (`--dry-run` liest R2 und prüft alles,
+lädt aber nichts hoch):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
+  python -m etl.afir.publish --dry-run
+```
+
+Den Dienst bei Bedarf anhalten (`stop` wartet höchstens 30 Sekunden; ein
+abgebrochener Tageslauf ist unkritisch, weil `state/last_built_day` erst nach
+allen Ausgaben fortgeschrieben wird und der Tag beim nächsten Lauf neu entsteht):
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env stop afir-daily
+```
+
+---
+
+## 6. Speicher im Blick behalten
 
 Die Rohdaten wachsen laufend (besonders bei dynamischen Angeboten). Den
-Speicherplatz deshalb regelmäßig prüfen, bis die automatische Bereinigung (#84)
-aktiv ist.
+Speicherplatz deshalb regelmäßig prüfen. Der Tagesdienst (Abschnitt 5) löscht
+alte, schon aufbereitete Rohdaten selbst.
 
 Freien Platz auf der SD-Karte bzw. Festplatte anzeigen (`df -h` listet alle
 Laufwerke und deren Auslastung in lesbaren Einheiten wie GB auf):
@@ -411,7 +497,7 @@ du -sh /srv/afir/*
 
 ---
 
-## 6. Häufige Fehler (Pull-Collector)
+## 7. Häufige Fehler (Pull-Collector)
 
 Im Container-Log siehst du die Durchgangs-Zähler (`errors=...`,
 `unavailable=...`), 404-Pausen und Konfigurationsfehler (`logs --tail 100`
@@ -472,7 +558,7 @@ tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 
 ---
 
-## 7. Nach längerem Ausfall
+## 8. Nach längerem Ausfall
 
 Nach einem Strom-, Internet- oder Mobilithek-Ausfall musst du **nichts tun**.
 
@@ -481,16 +567,19 @@ Nach einem Strom-, Internet- oder Mobilithek-Ausfall musst du **nichts tun**.
   `AFIR_CURSOR_MAX_AGE_MIN` (Standard: 60 Minuten), setzt der Collector ihn
   selbstständig zurück (`reset: true` im Abrufprotokoll) und beginnt automatisch
   beim nächsten Snapshot (#69).
-- Durch `restart: unless-stopped` (Collector) bzw. `restart: always`
-  (Push-Empfänger) starten die Container nach einem Neustart von `hal` wieder
-  von selbst.
+- Durch `restart: unless-stopped` (Collector, Tagesdienst) bzw.
+  `restart: always` (Push-Empfänger) starten die Container nach einem Neustart
+  von `hal` wieder von selbst.
+- Der Tagesdienst rechnet beim Start alle verpassten Tage nach und lädt danach
+  die Serving-Dateien hoch (Abschnitt 5). Tage, an denen der Collector nicht
+  lief, erscheinen mit entsprechenden Lücken (`unknown`) in den Daten.
 - Nach einem Stromausfall ohne Netzzeit lohnt ein kurzer Blick auf
   `timedatectl status`, weil sowohl TLS als auch die Zeiger-Altersprüfung eine
   korrekte Systemuhrzeit brauchen.
 
 ---
 
-## 8. Sicherheit und Backups
+## 9. Sicherheit und Backups
 
 ### Nie ins Git-Repository committen
 
