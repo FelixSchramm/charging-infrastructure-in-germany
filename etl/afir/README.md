@@ -276,7 +276,7 @@ Die Tageswerte rechnen mit genau vier Statusklassen (`STATUS_CLASSES`): `occupie
 | `unknown`, `extendedG` | `unknown` | Zustand unbekannt oder nicht weiter spezifiziert (kein Warn-Log) |
 | alle anderen / fehlende Werte | `unknown` | unbekannte Zeichenketten (auch aufgelöste `extendedValueG`) sowie `None`/`NaN` ergeben `unknown` plus einmalige Warnung im Log je Wert |
 
-**Live-Befunde:** Tesla meldet `occupied` statt `charging` (und im Snapshot 78 % `unknown`), weshalb `occupied` in #80 ebenfalls als Belegung zählt; der Qualitätsbericht (#89) weist je Angebot aus, welcher Belegt-Wert verwendet wird. EnBW meldete in der Stichprobe ausschließlich `available`, `charging` und `outOfOrder`.
+**Live-Befunde:** Tesla meldet `occupied` statt `charging` (und im Snapshot 78 % `unknown`), weshalb `occupied` in #80 ebenfalls als Belegung zählt; welcher Belegt-Wert ein Angebot verwendet, zeigt `raw_status` in `afir_events` (der Qualitätsbericht, #89, weist ihn nicht gesondert aus). EnBW meldete in der Stichprobe ausschließlich `available`, `charging` und `outOfOrder`.
 
 ## Datenabdeckung und Lücken (`coverage.py`)
 
@@ -394,6 +394,40 @@ Die Ausgabe hat die Spalten `evse_id`, `offer_id`, `price_kwh_min`, `price_kwh_m
 - **Leere Bestände:** Fehlen `curated/afir_daily/` oder `curated/afir_sites/` oder sind sie leer, schreibt `build_serving` gültige leere ZSTD-Parquet-Dateien mit den Zielschemata; ungültige oder fremde Verzeichnisse sowie Symlinks werden ignoriert.
 - **Ältere Schemata und Speicher:** Beide Bestände werden mit `union_by_name=true` gelesen, damit Partitionen aus der Zeit vor einer Schemaerweiterung (z. B. `afir_sites` vor #86 ohne `ags`) als `NULL`-Spalten einfließen, statt den Lauf abzubrechen. Überschreitet DuckDB sein Speicherlimit, lagert es nach `<data_dir>/.staging/write-*/duckdb_tmp` aus (nicht ins Arbeitsverzeichnis, das im Container nicht beschreibbar ist); das Verzeichnis wird danach gelöscht.
 
+## Qualitätsbericht (`quality.py`)
+
+Der Qualitätsbericht macht sichtbar, welche Betreiber brauchbare Daten liefern (#89). `build_day` schreibt je Berliner Tag eine Zeile **je dynamischem Angebot** nach `curated/afir_quality/date=YYYY-MM-DD/quality.parquet` (ZSTD, `QUALITY_SCHEMA`). Es zählen alle Angebote, die der Tag verarbeitet (Rohdaten, Carry-in oder Abrufprotokoll); rein statische Angebote haben keine Zeile. Die Datei bleibt lokal und geht nicht nach R2.
+
+| Funktion | Zweck |
+|---|---|
+| `stream_facts(events, carry_in, snapshots, deltas)` | zählt während der Verarbeitung eines Angebots, was danach nicht mehr im Speicher liegt (Events, Pakete, `planned`/`removed`); `build_day` ruft sie je Angebot auf |
+| `build_quality(day, facts, daily, state, sites, fetchlog)` | berechnet die Zeilen aller Angebote aus den fertigen Tagestabellen und dem Abrufprotokoll |
+| `write_quality(df, base_path, day)` | schreibt die Partition atomar wie die anderen Tagestabellen; eine Wiederholung ersetzt sie, eine Zeile mit anderem `date` löst `ValueError` aus |
+| `log_worst_offers(quality, count=5)` | loggt die Angebote mit der niedrigsten mittleren Abdeckung |
+
+| Spalte | Inhalt |
+|---|---|
+| `date`, `offer_id` | Schlüssel |
+| `evse_count` | Zeilen des Angebots in `afir_daily` (Ladepunkte mit `evse_id`) |
+| `mean_coverage_pct` | Mittel von `coverage_pct` über diese Zeilen, `NULL` ohne Zeile |
+| `unknown_pct` | Anteil der Minuten in `unknown` an allen Minuten dieser Zeilen |
+| `event_count` | Zeilen des Angebots in `afir_events` (inklusive `gap`-Events) |
+| `points_without_price` | Zeilen ohne kWh-, Minuten- und Sitzungspreis (`free` ist ein Preis von 0, kein fehlender) |
+| `status_without_master` | Ladepunkte des Endstands, für die keine Stammdatenzeile gefunden wird |
+| `points_without_evse_id` | Ladepunkte mit Stammdatenzeile, aber ohne EVSE-ID; sie fehlen in `afir_daily` |
+| `station_id_bnetza_pct` | Anteil der Ladepunkte mit Stammdatenzeile, deren `station_id_bnetza` im BNetzA-Register gefunden wurde (`match_method = station_id`, #86); `NULL` ohne Register oder Stammdaten |
+| `planned_points`, `removed_points` | Ladepunkte, die am Tag oder im Carry-in `planned` bzw. `removed` gemeldet haben; sie zählen in `afir_daily` als `out_of_order` und verzerren die Störungsquote, wenn sie dauerhaft stillgelegt sind |
+| `snapshot_count`, `delta_count` | gelesene Snapshots und Deltas des Tages |
+| `limit_unavailable_pct` | Anteil der Pull-Durchgänge des Tages mit `final_outcome` `limit` oder `unavailable`, `NULL` ohne Durchgang (Push-Angebote) |
+| `minutes_since_data` | Minuten vom letzten Durchgang (oder Push-Herzschlag) mit gespeicherten Paketen bis zum Tagesende, `NULL` wenn der Tag kein Paket brachte |
+
+**Regeln:**
+
+- **Stammdaten eines dynamischen Angebots:** Statische und dynamische Daten stammen meist aus verschiedenen Angeboten. Die Zuordnung läuft deshalb wie in `build_events` über die Ladepunkt-ID (`refill_point_idg`) der Punkte des Endstands: eine Zeile des Angebots selbst gewinnt, sonst muss die ID in genau einem statischen Angebot vorkommen (mehrdeutige IDs ergeben keinen Treffer). `status_without_master` und `points_without_evse_id` überlappen deshalb nicht: Der erste zählt fehlende Stammdaten, der zweite Stammdaten ohne EVSE-ID. Stammdaten, die das Statusangebot nie meldet, bleiben unberücksichtigt.
+- **Abrufprotokoll:** Zählt nur Einträge mit `kind != "stat"` im Berliner Tag (wie `coverage.py`). Ein ruhiger Feed, der nur bei Änderungen Pakete liefert, kann einen hohen Wert in `minutes_since_data` haben, ohne gestört zu sein; der Wert gehört zusammen mit `mean_coverage_pct` und `limit_unavailable_pct` gelesen.
+- **Schlechteste Abdeckung:** `build_day` loggt am Ende eines Tages eine `INFO`-Zeile `Worst AFIR coverage on <Tag>: <offer_id>=<Abdeckung> (evse=<n>), ...` mit höchstens 5 Angeboten, aufsteigend nach `mean_coverage_pct`. Ein Angebot ohne Ladepunktzeile hat keine Abdeckung (`n/a`) und steht zuerst, denn es hat nichts Brauchbares geliefert.
+- **Reihenfolge in `build_day`:** Der Bericht entsteht nach `afir_sites` und vor den Serving-Aggregaten; ein Schreibfehler (`OSError`) bricht den Tag ab, bevor `state/last_built_day` vorrückt.
+
 ## Upload nach R2 (`publish.py`)
 
 `publish.py` lädt die beiden Serving-Dateien aus `<AFIR_DATA_DIR>/serving/` (#87) nach Cloudflare R2, damit das Dashboard auf Streamlit Cloud sie lesen kann (#94). Rohdaten und `curated/` bleiben auf `hal`. Aufruf über `python -m etl.afir.publish [--dry-run] [--data-dir <Pfad>]`; der Tagesdienst (#88) ruft `publish_serving` einmal nach allen nachgeholten Tagen auf. `build_day` lädt bewusst nichts hoch, damit ein Nachholen über mehrere Tage nicht je Tag hochlädt und ein fehlgeschlagener Upload `state/last_built_day` nicht blockiert.
@@ -452,8 +486,8 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 2. **Abdeckung und Lücken (#78):** Lädt das Abrufprotokoll für die 23, 24 oder 25 UTC-Stunden des Berliner Tages (`load_fetchlog`) und berechnet `alive_minutes` und `gaps`. Dynamische Angebote ohne jeglichen Eintrag im Abrufprotokoll erhalten bei Tageslänge über `AFIR_CURSOR_MAX_AGE_MIN` eine ganztägige Lücke, damit mitgeführter Zustand bis zum nächsten Snapshot ungültig (`valid = False`) wird.
 3. **Carry-in:** Liest `state/afir_state/date=<Vortag>/state.parquet`, sofern vorhanden. Fehlt die Datei (erster Tag), läuft der Tag ohne Carry-in; Zustände bis zum ersten Snapshot bleiben `unknown`.
 4. **Angebotsweise Verarbeitung (speicherschonend):** Sammelt alle dynamischen Angebote aus Rohdaten des Tages, Carry-in und Abrufprotokoll und verarbeitet sie einzeln. Die dynamischen Stundendateien der UTC-Tage `d - 1` und `d` innerhalb von `[start_utc, end_utc)` werden über `iter_raw` (#70) und `parse_dynamic` (#74) als Strom in Eingangsreihenfolge gelesen (mit `received_at` bei Push-Paketen, sonst `fetched_at`). `build_events` (#77) erzeugt Events und Endstand; die Events jedes Angebots werden direkt als Row-Group in eine Staging-Parquet-Datei geschrieben und anschließend verworfen, sodass nie die Rohdaten oder Events aller Angebote gleichzeitig im Arbeitsspeicher liegen. Danach berechnen `state_minutes` (#79/#80), `daily_prices` (#81) und `merge_daily` (#82) die Tageszeilen des Angebots.
-5. **Anreicherung, atomare Ausgabe, Serving-Aggregate und Fortschrittsmarke:** Reichert `afir_sites` vor dem Schreiben über `sites.py` (#86) mit Kreisdaten (`ags`, `kreis`, `bundesland`) und BNetzA-Verknüpfung (`bnetza_ladestation_id`, `bnetza_ladepunkt_id`, `match_method`, `match_distance_m`; bei nicht erreichbarem R2 `None`) an, schreibt der Reihe nach `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet` (über `.staging/` und `os.replace`), `curated/afir_daily/date=YYYY-MM-DD/daily.parquet` (`write_daily`), `state/afir_state/date=YYYY-MM-DD/state.parquet` (`write_state`) sowie `curated/afir_sites/snapshot_date=YYYY-MM-DD/sites.parquet` (`write_sites`) und rechnet anschließend die vollständigen Serving-Dateien `serving/afir_kreis_day.parquet` und `serving/afir_operator_day.parquet` über `build_serving` (#87) neu. Erst wenn alle Ausgaben erfolgreich geschrieben sind, wird `state/last_built_day` atomar auf `YYYY-MM-DD` fortgeschrieben — jedoch nur lückenlos (`Vortag + 1 Tag` bzw. beim ersten Lauf): Das Nachbauen eines älteren Tages lässt eine neuere Marke stehen, und das Überspringen ungebauter Tage warnt und verschiebt `last_built_day` nicht, damit die Aufbewahrung (#83) keine ungebauten Rohdaten löscht. Zweimaliges Ausführen für denselben Tag ersetzt alle Ausgabedateien vollständig und ändert das Ergebnis nicht.
-6. **Zusammenfassung:** Loggt am Ende jedes Tages `INFO` mit Anzahl EVSE, Stammdaten-Ladepunkten (`sites`), Paketen (Snapshots/Deltas), Events, mittlerer Abdeckung und Laufzeit.
+5. **Anreicherung, atomare Ausgabe, Serving-Aggregate und Fortschrittsmarke:** Reichert `afir_sites` vor dem Schreiben über `sites.py` (#86) mit Kreisdaten (`ags`, `kreis`, `bundesland`) und BNetzA-Verknüpfung (`bnetza_ladestation_id`, `bnetza_ladepunkt_id`, `match_method`, `match_distance_m`; bei nicht erreichbarem R2 `None`) an, schreibt der Reihe nach `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet` (über `.staging/` und `os.replace`), `curated/afir_daily/date=YYYY-MM-DD/daily.parquet` (`write_daily`), `state/afir_state/date=YYYY-MM-DD/state.parquet` (`write_state`) sowie `curated/afir_sites/snapshot_date=YYYY-MM-DD/sites.parquet` (`write_sites`) und `curated/afir_quality/date=YYYY-MM-DD/quality.parquet` (`write_quality`, #89) und rechnet anschließend die vollständigen Serving-Dateien `serving/afir_kreis_day.parquet` und `serving/afir_operator_day.parquet` über `build_serving` (#87) neu. Erst wenn alle Ausgaben erfolgreich geschrieben sind, wird `state/last_built_day` atomar auf `YYYY-MM-DD` fortgeschrieben — jedoch nur lückenlos (`Vortag + 1 Tag` bzw. beim ersten Lauf): Das Nachbauen eines älteren Tages lässt eine neuere Marke stehen, und das Überspringen ungebauter Tage warnt und verschiebt `last_built_day` nicht, damit die Aufbewahrung (#83) keine ungebauten Rohdaten löscht. Zweimaliges Ausführen für denselben Tag ersetzt alle Ausgabedateien vollständig und ändert das Ergebnis nicht.
+6. **Zusammenfassung:** Loggt am Ende jedes Tages `INFO` mit Anzahl EVSE, Stammdaten-Ladepunkten (`sites`), Paketen (Snapshots/Deltas), Events, mittlerer Abdeckung und Laufzeit, danach die 5 Angebote mit der schlechtesten Abdeckung aus dem Qualitätsbericht.
 
 ## Tagesdienst (`daily_runner.py`)
 
