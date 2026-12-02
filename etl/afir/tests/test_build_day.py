@@ -24,6 +24,7 @@ from etl.afir.collector.raw import append_raw
 from etl.afir.coverage import day_bounds_utc
 from etl.afir.events import EVENT_COLUMNS
 from etl.afir.output import DAILY_SCHEMA, SITES_SCHEMA, STATE_SCHEMA
+from etl.afir.quality import QUALITY_SCHEMA
 from etl.afir.retention import read_last_built_day
 from etl.afir.serving import KREIS_DAY_SCHEMA, OPERATOR_DAY_SCHEMA
 
@@ -664,6 +665,11 @@ def test_corrupt_dynamic_record_is_skipped_and_empty_day_writes_valid_files(
     assert pq.ParquetFile(summary.state_path).read().num_rows == 0
     assert pq.ParquetFile(summary.sites_path).read().num_rows == 0
     assert pq.read_schema(summary.sites_path).equals(SITES_SCHEMA)
+    # The offer with only a corrupt package still gets a row: nothing usable.
+    quality = pd.read_parquet(summary.quality_path)
+    assert quality["offer_id"].tolist() == [DYN_OFFER]
+    assert quality.loc[0, "evse_count"] == 0
+    assert pd.isna(quality.loc[0, "mean_coverage_pct"])
     assert read_last_built_day(tmp_path) == DAY1
 
 
@@ -1327,3 +1333,88 @@ def test_build_day_writes_serving_files_and_protects_last_built_day(
         build_day(DAY2, tmp_path)
 
     assert read_last_built_day(tmp_path) == DAY1
+
+
+def test_build_day_writes_quality_report_and_logs_worst_offers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """``build_day`` writes ``afir_quality`` per day and logs the worst offers."""
+    _seed_two_day_fixtures(tmp_path)
+    # A collector run that stored a package at 10:00 UTC on day 2.
+    append_fetchlog(
+        tmp_path,
+        datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+        [
+            FetchLogResult(
+                offer_id=DYN_OFFER,
+                subscription_id="101",
+                kind="dyn",
+                final_outcome="limit",
+                packages=1,
+            )
+        ],
+    )
+
+    with caplog.at_level(logging.INFO, logger="etl.afir.quality"):
+        s1, s2 = build_range(DAY1, DAY2, tmp_path)
+
+    assert s1.quality_path == (
+        tmp_path / "curated" / "afir_quality" / "date=2026-11-30" / "quality.parquet"
+    )
+    assert pq.read_schema(s1.quality_path).equals(QUALITY_SCHEMA)
+
+    day1 = pd.read_parquet(s1.quality_path)
+    assert day1["offer_id"].tolist() == [DYN_OFFER]
+    row1 = day1.iloc[0]
+    assert row1["evse_count"] == 3
+    assert row1["mean_coverage_pct"] == pytest.approx(s1.mean_coverage_pct)
+    assert row1["event_count"] == s1.events_count
+    assert row1["snapshot_count"] == 1
+    assert row1["delta_count"] == 4
+    # Static master data has an offer of its own; the dynamic point without an
+    # EVSE-ID is still found there by its point ID.
+    assert row1["status_without_master"] == 0
+    assert row1["points_without_evse_id"] == 1
+    assert row1["limit_unavailable_pct"] == 0.0
+    assert pd.isna(row1["minutes_since_data"])
+
+    row2 = pd.read_parquet(s2.quality_path).iloc[0]
+    assert row2["snapshot_count"] == 0
+    assert row2["delta_count"] == 1
+    assert row2["mean_coverage_pct"] == pytest.approx(100.0)
+    assert row2["limit_unavailable_pct"] == pytest.approx(100.0 / 1441)
+    assert row2["minutes_since_data"] == 780
+
+    worst = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.getMessage().startswith("Worst AFIR coverage")
+    ]
+    assert worst == [
+        f"Worst AFIR coverage on 2026-11-30: {DYN_OFFER}=2.55% (evse=3)",
+        f"Worst AFIR coverage on 2026-12-01: {DYN_OFFER}=100.00% (evse=3)",
+    ]
+
+    # A re-run replaces the partition.
+    build_day(DAY2, tmp_path)
+    assert list(s2.quality_path.parent.iterdir()) == [s2.quality_path]
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(s2.quality_path), pd.DataFrame([row2]).reset_index(drop=True)
+    )
+
+
+def test_last_built_day_not_updated_when_write_quality_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failed ``afir_quality`` write must leave ``state/last_built_day`` untouched."""
+    _seed_two_day_fixtures(tmp_path)
+
+    def fail_write_quality(*args, **kwargs):
+        """Simulate a disk failure when writing the quality report."""
+        raise OSError("quality disk full")
+
+    monkeypatch.setattr(build_day_mod, "write_quality", fail_write_quality)
+    with pytest.raises(OSError, match="quality disk full"):
+        build_day(DAY1, tmp_path)
+
+    assert read_last_built_day(tmp_path) is None
