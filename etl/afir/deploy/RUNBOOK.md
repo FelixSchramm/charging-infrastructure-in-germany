@@ -448,8 +448,12 @@ unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
   privaten `.env` eingebunden) setzt für die AFIR-Dienste den Router als
   DNS-Server. Das Image wird bei Bedarf mit `docker build --network host`
   gebaut.
+- Pi-hole lief vom 03.12. bis 04.12.2026 nicht (Portkonflikt 443 mit
+  Tailscale, behoben). Das DNS-Override bleibt als Absicherung.
 - Noch offen: R2-Schreibzugang (`AFIR_R2_*`, Upload wird bis dahin
-  übersprungen) und der Push-Empfänger (#96).
+  übersprungen) und Push über einen Cloudflare-Tunnel (#95). Entscheidung,
+  Messwerte und Reihenfolge:
+  [Push-Entscheidung](../docs/afir-push-entscheidung-2026-12-04.md).
 - Datenmenge am 04.12.2026 um 14 Uhr UTC: 144 MB im Datenverzeichnis nach
   etwa fünf Stunden Betrieb.
 
