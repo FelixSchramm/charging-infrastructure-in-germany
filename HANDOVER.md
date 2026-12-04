@@ -1,5 +1,5 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 130
 current_pr: 135
 integration_branch: agents/afir
@@ -17,25 +17,24 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- Issue **#130** and PR **#135** are open for rework. [Review findings](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/135#issuecomment-7403892872)
-- All 567 tests, Ruff and Black passed on `841de26`. With synthetic host paths,
-  `docker compose config` confirmed a read-only mount, seven days of retention
-  and a 20 GiB free-space threshold.
-- When the host VG250 directory is absent, `create_host_path: false` prevents
-  Compose from starting the daily service. The Python warning never runs.
-- The daily runner built 2026-11-30 with `stat_small.json` and a complete
-  synthetic shapefile. Removing only `VG250_KRS.shx` produced no startup
-  warning. District enrichment raised `DataSourceError` and the run finished
-  with zero days built and no `state/last_built_day`.
+- PR **#135** addresses the review findings for issue **#130** at `4ebb86c`.
+  Compose creates a missing VG250 source directory and mounts it read-only.
+  Startup warns with the path of the first unreadable shapefile component.
+  The SSD migration instructions use `up -d` with the previously active
+  service names to apply the SSD mount and 14-day retention.
+- All 569 tests, Ruff and Black passed. The offline test builds 2026-11-30
+  with a complete synthetic shapefile and `stat_small.json`. With
+  `VG250_KRS.shx` removed, the runner logs the startup warning and handles
+  the district join failure without writing `state/last_built_day`.
+- `docker compose config --format json` passed with a missing VG250 source
+  and synthetic host paths. It confirmed the read-only bind, seven days of
+  retention and a 20 GiB threshold on microSD, and the new data mount and
+  14-day retention for SSD. Container startup is a manual deploy check.
 
 ## Next step
 
-- Update PR **#135** so the read-only mount permits startup when the host
-  directory is absent. Make the startup warning identify a missing required
-  shapefile component and cover the missing index through district enrichment.
-- In the SSD migration instructions, show how to recreate the previously active
-  services with `docker compose --env-file … up -d` so they pick up the SSD
-  mount and 14-day retention. Rerun the checks and return the PR for review.
+- Review PR **#135** against the findings for issue **#130** and merge into
+  `agents/afir` if approved. [Review findings](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/135#issuecomment-7403892872)
 
 ## Open questions / decisions taken
 
