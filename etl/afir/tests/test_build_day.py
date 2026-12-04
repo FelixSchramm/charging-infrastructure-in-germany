@@ -1438,6 +1438,7 @@ def test_build_day_writes_quality_report_and_logs_worst_offers(
     # EVSE-ID is still found there by its point ID.
     assert row1["status_without_master"] == 0
     assert row1["points_without_evse_id"] == 1
+    assert row1["evse_id_fallback_pct"] == pytest.approx(0.0)
     assert row1["limit_unavailable_pct"] == 0.0
     assert pd.isna(row1["minutes_since_data"])
 
@@ -1572,3 +1573,148 @@ def test_build_day_processes_snapshots_without_message_container(
         if "without messageContainer" in rec.getMessage()
     ]
     assert len(rerun_notices) == 1
+
+
+def test_build_day_gls_like_untyped_evse_ids_and_carry_forward(tmp_path: Path):
+    """GLS-like untyped EVSE-IDs appear in daily rows and report fallback share."""
+    stat_sub = _sub("stat-gls", "stat", "200")
+    dyn_sub = _sub("dyn-gls", "dyn", "201")
+
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        (FIXTURES / "stat_gls_like.json").read_bytes(),
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    point_ids = [f"d3000000-0000-4000-8000-00000000000{i}" for i in range(1, 6)]
+    snapshot = {
+        "messageContainer": {
+            "exchangeInformation": {
+                "exchangeContext": {"codedExchangeProtocol": {"value": "snapshotPull"}}
+            },
+            "payload": [
+                {
+                    "modelBaseVersionG": "3",
+                    "profileVersionG": "01-00-00",
+                    "aegiEnergyInfrastructureStatusPublication": {
+                        "publicationTime": "2026-11-30T23:30:00+01:00",
+                        "tableReference": [
+                            {"idG": "d0000000-0000-4000-8000-000000000001"}
+                        ],
+                        "energyInfrastructureSiteStatus": [
+                            {
+                                "reference": {
+                                    "idG": "d1000000-0000-4000-8000-000000000001"
+                                },
+                                "energyInfrastructureStationStatus": [
+                                    {
+                                        "reference": {
+                                            "idG": (
+                                                "d2000000-0000-4000-8000-000000000001"
+                                            )
+                                        },
+                                        "refillPointStatus": [
+                                            {
+                                                "aegiElectricChargingPointStatus": {
+                                                    "reference": {
+                                                        "idG": pid,
+                                                        "versionG": "1",
+                                                    },
+                                                    "lastUpdated": (
+                                                        "2026-11-30T23:30:00+01:00"
+                                                    ),
+                                                    "status": {"value": "available"},
+                                                }
+                                            }
+                                            for pid in point_ids
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    }
+    delta = copy.deepcopy(snapshot)
+    delta["messageContainer"]["exchangeInformation"]["exchangeContext"][
+        "codedExchangeProtocol"
+    ]["value"] = "deltaPull"
+    delta_pub = delta["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]
+    delta_pub["publicationTime"] = "2026-11-30T23:40:00+01:00"
+    delta_pub["energyInfrastructureSiteStatus"][0]["energyInfrastructureStationStatus"][
+        0
+    ]["refillPointStatus"] = [
+        {
+            "aegiElectricChargingPointStatus": {
+                "reference": {"idG": point_ids[0], "versionG": "1"},
+                "lastUpdated": "2026-11-30T23:40:00+01:00",
+                "status": {"value": "charging"},
+            }
+        }
+    ]
+
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(snapshot).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 30, 1, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(delta).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 40, 1, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY1, ["dyn-gls"])
+    _write_alive_fetchlog(tmp_path, DAY2, ["dyn-gls"])
+
+    s1, s2 = build_range(DAY1, DAY2, tmp_path)
+
+    daily1 = pd.read_parquet(s1.daily_path).set_index("evse_id")
+    assert set(daily1.index) == {
+        "DE*SYG*E0000001",
+        "DE*SYG*E0000002",
+        "DE*SYG*E0000003",
+    }
+    assert daily1.loc["DE*SYG*E0000001", "occupied_min"] == 20
+    assert daily1.loc["DE*SYG*E0000001", "occupancy_count"] == 1
+    assert daily1.loc["DE*SYG*E0000001", "price_kwh_time_weighted"] == pytest.approx(
+        0.49
+    )
+
+    sites1 = pd.read_parquet(s1.sites_path)
+    assert pq.read_schema(s1.sites_path).equals(SITES_SCHEMA)
+    assert set(sites1["ags"].dropna()) == {"08111"}
+
+    q1 = pd.read_parquet(s1.quality_path).iloc[0]
+    assert pq.read_schema(s1.quality_path).equals(QUALITY_SCHEMA)
+    assert q1["evse_count"] == 3
+    assert q1["points_without_evse_id"] == 2
+    assert q1["evse_id_fallback_pct"] == pytest.approx(200.0 / 3)
+
+    # Day 2 carries sites forward from day 1 without a new static package.
+    q2 = pd.read_parquet(s2.quality_path).iloc[0]
+    assert q2["evse_count"] == 3
+    assert q2["evse_id_fallback_pct"] == pytest.approx(200.0 / 3)
+
+
+def test_build_day_handles_legacy_previous_sites_without_evse_id_source(tmp_path: Path):
+    """Pre-#133 ``afir_sites`` snapshots without ``evse_id_source`` load cleanly."""
+    _seed_two_day_fixtures(tmp_path)
+    s1 = build_day(DAY1, tmp_path)
+
+    # Rewrite day 1 sites.parquet without evse_id_source to simulate a pre-#133 file.
+    legacy_sites = pd.read_parquet(s1.sites_path).drop(columns=["evse_id_source"])
+    legacy_sites.to_parquet(s1.sites_path, index=False)
+
+    s2 = build_day(DAY2, tmp_path)
+    sites2 = pd.read_parquet(s2.sites_path)
+    assert pq.read_schema(s2.sites_path).equals(SITES_SCHEMA)
+    assert sites2["evse_id_source"].isna().all()
+    q2 = pd.read_parquet(s2.quality_path).iloc[0]
+    assert pd.isna(q2["evse_id_fallback_pct"])
