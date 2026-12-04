@@ -90,6 +90,7 @@ def _daily_row(
         "price_session": None,
         "currency": "EUR" if price_kwh_time_weighted is not None else None,
         "price_change_count": 0,
+        "tax_rate_assumed": False,
     }
 
 
