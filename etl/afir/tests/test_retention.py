@@ -1,4 +1,4 @@
-"""Tests for AFIR raw-data retention (``etl.afir.retention``)."""
+"""Tests for AFIR raw-data and event retention (``etl.afir.retention``)."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from pathlib import Path
 import pytest
 
 from etl.afir.collector.config import ConfigError
+from etl.afir.output import DAILY_SCHEMA, write_daily
 from etl.afir.retention import (
     LAST_BUILT_DAY_FILE,
     berlin_days_for_utc_day,
+    cleanup_events,
     cleanup_raw,
     main,
     read_last_built_day,
@@ -475,6 +477,107 @@ def test_cli_dry_run_and_invalid_env(
 
     monkeypatch.setenv("AFIR_RAW_RETENTION_DAYS", "0")
     assert main(["--data-dir", str(tmp_path)], now=now) == 2
+
+
+def _make_event_files(data_dir: Path, day: date) -> tuple[Path, Path]:
+    """Write synthetic event files in both supported layouts.
+
+    :param data_dir: temporary pipeline directory
+    :param day: Berlin day represented by both files
+    :return: files in the date and month partitions
+    """
+    root = data_dir / "curated" / "afir_events"
+    month = root / f"year={day:%Y}" / f"month={day:%m}"
+    paths = (
+        root / f"date={day.isoformat()}" / "events.parquet",
+        month / f"events_{day.isoformat()}.parquet",
+    )
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic events")
+    return paths
+
+
+@pytest.mark.parametrize("setting", [None, "", "  "])
+def test_event_retention_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str | None
+) -> None:
+    """Unset or blank settings keep events even for an old day with daily output."""
+    if setting is None:
+        monkeypatch.delenv("AFIR_EVENTS_RETENTION_DAYS", raising=False)
+    else:
+        monkeypatch.setenv("AFIR_EVENTS_RETENTION_DAYS", setting)
+    day = date(2026, 11, 1)
+    write_daily(DAILY_SCHEMA.empty_table().to_pandas(), tmp_path, day)
+    event_files = _make_event_files(tmp_path, day)
+
+    cleanup_events(tmp_path, date(2026, 12, 4))
+
+    assert all(path.is_file() for path in event_files)
+
+
+def test_event_retention_deletes_only_expired_days_with_daily_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both layouts require an expired date and a matching daily Parquet file."""
+    monkeypatch.setenv("AFIR_EVENTS_RETENTION_DAYS", "7")
+    old = date(2026, 11, 26)
+    boundary = date(2026, 11, 27)
+    unbuilt = date(2026, 11, 25)
+    daily = DAILY_SCHEMA.empty_table().to_pandas()
+    old_daily = write_daily(daily, tmp_path, old)
+    boundary_daily = write_daily(daily, tmp_path, boundary)
+    (old_daily.parent.parent / f"date={unbuilt}").mkdir()
+    old_partition_file, old_month_file = _make_event_files(tmp_path, old)
+    boundary_files = _make_event_files(tmp_path, boundary)
+    unbuilt_files = _make_event_files(tmp_path, unbuilt)
+    serving_file = tmp_path / "serving" / "afir_kreis_day.parquet"
+    serving_file.parent.mkdir()
+    serving_file.write_bytes(b"keep")
+
+    cleanup_events(tmp_path, date(2026, 12, 4))
+    cleanup_events(tmp_path, date(2026, 12, 4))
+
+    assert not old_partition_file.parent.exists()
+    assert not old_month_file.exists()
+    assert all(path.is_file() for path in (*boundary_files, *unbuilt_files))
+    assert old_daily.is_file()
+    assert boundary_daily.is_file()
+    assert serving_file.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    ("linked_path", "month_layout"),
+    [
+        ("curated", False),
+        ("curated/afir_daily/date=2026-11-26/daily.parquet", False),
+        ("curated/afir_events", False),
+        ("curated/afir_events/date=2026-11-26", False),
+        ("curated/afir_events/year=2026", True),
+        ("curated/afir_events/year=2026/month=11", True),
+        ("curated/afir_events/year=2026/month=11/events_2026-11-26.parquet", True),
+    ],
+)
+def test_event_retention_skips_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    linked_path: str,
+    month_layout: bool,
+) -> None:
+    """Leave linked paths intact and require a regular file as proof of daily output."""
+    monkeypatch.setenv("AFIR_EVENTS_RETENTION_DAYS", "7")
+    day = date(2026, 11, 26)
+    write_daily(DAILY_SCHEMA.empty_table().to_pandas(), tmp_path, day)
+    date_file, month_file = _make_event_files(tmp_path, day)
+    event_file = month_file if month_layout else date_file
+    original = tmp_path / linked_path
+    moved = original.rename(tmp_path / "outside-curated")
+    original.symlink_to(moved, target_is_directory=moved.is_dir())
+
+    cleanup_events(tmp_path, date(2026, 12, 4))
+
+    assert original.is_symlink()
+    assert event_file.read_bytes() == b"synthetic events"
 
 
 def test_module_entrypoint_dry_run_subprocess(tmp_path: Path) -> None:

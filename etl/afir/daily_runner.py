@@ -10,12 +10,12 @@ Runs until it receives ``SIGTERM`` or ``SIGINT``. At start and then every day at
 03:30 ``Europe/Berlin`` it does three things in order:
 
 1. Build every ``Europe/Berlin`` day from ``state/last_built_day`` + 1 up to
-   yesterday with :func:`etl.afir.build_day.build_day`, oldest first. A failing
-   day stops this loop (no day is skipped); the next run retries it.
+   yesterday with :func:`etl.afir.build_day.build_day`, oldest first. Low or
+   unknown disk space and build errors stop catch-up for this run.
 2. Upload the serving files to R2 once with
    :func:`etl.afir.publish.publish_serving`. A failed upload never stops the
    service and never touches ``state/last_built_day``; the next run retries it.
-3. Delete old raw data with :func:`etl.afir.retention.cleanup_raw`.
+3. Delete eligible raw data and, if configured, curated events.
 """
 
 from __future__ import annotations
@@ -29,18 +29,21 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from etl.afir.build_day import build_day
-from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError
+from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError, resolve_min_free_gb
 from etl.afir.collector.main import (
     _install_signal_handlers,
     _restore_signal_handlers,
     _utc_now,
+    low_disk_error,
 )
 from etl.afir.publish import publish_serving
 from etl.afir.retention import (
     BERLIN_TZ,
     LAST_BUILT_DAY_FILE,
+    cleanup_events,
     cleanup_raw,
     read_last_built_day,
+    resolve_events_retention_days,
     resolve_retention_days,
 )
 from etl.afir.serving import SERVING_DIR
@@ -125,9 +128,13 @@ def run_once(
     :return: days built in this run, oldest first
     """
     base = Path(data_dir)
-    yesterday = current.astimezone(BERLIN_TZ).date() - timedelta(days=1)
+    today = current.astimezone(BERLIN_TZ).date()
+    yesterday = today - timedelta(days=1)
+    min_free_gb = resolve_min_free_gb()
     built: list[date] = []
     for day in _days_to_build(base, yesterday):
+        if low_disk_error(base, min_free_gb, skipped=f"deferring build of {day}"):
+            break
         try:
             build_fn(day, base)
         except Exception:  # keep the service alive; retry at the next run
@@ -150,6 +157,11 @@ def run_once(
         cleanup_fn(base)
     except Exception as exc:
         logger.error("Raw retention failed: %s: %s", type(exc).__name__, exc)
+
+    try:
+        cleanup_events(base, today)
+    except Exception as exc:
+        logger.error("Event retention failed: %s: %s", type(exc).__name__, exc)
 
     logger.info("Daily run finished: built %d day(s) %s", len(built), built)
     return built
@@ -188,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(
         prog="python -m etl.afir.daily_runner",
-        description="Build the AFIR days daily, upload to R2 and clean up raw data.",
+        description="Build the AFIR days daily, upload to R2 and apply retention.",
     )
     parser.add_argument(
         "--data-dir",
@@ -222,8 +234,10 @@ def main(
         os.environ.get("AFIR_DATA_DIR", "").strip() or str(DEFAULT_DATA_DIR)
     )
     try:
-        # Fail now instead of at the first retention run in the night.
+        # Reject invalid storage settings at startup.
+        resolve_min_free_gb()
         resolve_retention_days()
+        resolve_events_retention_days()
     except ConfigError as exc:
         logger.error("Invalid configuration: %s", exc)
         return 2

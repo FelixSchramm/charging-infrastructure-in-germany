@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
 from etl.afir import daily_runner
 from etl.afir.collector.config import ConfigError
+from etl.afir.collector.main import BYTES_PER_GB
 from etl.afir.daily_runner import (
     _seconds_until_next_run,
     main,
@@ -109,6 +113,19 @@ def rec(tmp_path: Path) -> Recorder:
     return Recorder(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def mock_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the default storage settings and a fixed disk capacity in runner tests.
+
+    :param monkeypatch: fixture for temporary environment and disk-usage changes
+    """
+    monkeypatch.delenv("AFIR_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("AFIR_EVENTS_RETENTION_DAYS", raising=False)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _path: SimpleNamespace(free=50 * BYTES_PER_GB)
+    )
+
+
 def test_nothing_to_do_still_publishes_and_cleans_up(rec: Recorder) -> None:
     """An up-to-date marker builds nothing but still uploads and cleans up once."""
     _write_marker(rec.data_dir, YESTERDAY)
@@ -140,6 +157,59 @@ def test_three_missing_days_are_built_in_order_with_one_upload(rec: Recorder) ->
     assert rec.built == built
     assert len(rec.publishes) == 1
     assert len(rec.cleanups) == 1
+
+
+@pytest.mark.parametrize(("setting", "threshold"), [(None, 10), ("20.5", 20.5)])
+def test_disk_check_pauses_catch_up_and_retries(
+    rec: Recorder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setting: str | None,
+    threshold: float,
+) -> None:
+    """Each day checks free space, and the next run retries the deferred day."""
+    if setting is not None:
+        monkeypatch.setenv("AFIR_MIN_FREE_GB", setting)
+    first = YESTERDAY - timedelta(days=2)
+    _write_marker(rec.data_dir, first - timedelta(days=1))
+    disk_usage = Mock(
+        side_effect=[
+            SimpleNamespace(free=int(free_gib * BYTES_PER_GB))
+            for free_gib in (threshold, threshold - 1, threshold, threshold)
+        ]
+    )
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+
+    assert rec.run() == [first]
+    assert disk_usage.call_args_list == [call(rec.data_dir), call(rec.data_dir)]
+    assert read_last_built_day(rec.data_dir) == first
+    assert rec.publishes == [rec.data_dir / "serving"]
+    assert rec.cleanups == [rec.data_dir]
+    assert "Low disk space" in caplog.text
+    assert f"deferring build of {first + timedelta(days=1)}" in caplog.text
+
+    assert rec.run() == [first + timedelta(days=1), YESTERDAY]
+    assert read_last_built_day(rec.data_dir) == YESTERDAY
+
+
+def test_disk_check_failure_runs_upload_and_both_retention_steps(
+    rec: Recorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unreadable filesystem defers the first build and still runs cleanup."""
+    marker = YESTERDAY - timedelta(days=1)
+    _write_marker(rec.data_dir, marker)
+    monkeypatch.setattr(shutil, "disk_usage", Mock(side_effect=OSError("stale mount")))
+    events_cleanup = Mock()
+    monkeypatch.setattr(daily_runner, "cleanup_events", events_cleanup)
+
+    assert rec.run() == []
+    assert rec.built == []
+    assert read_last_built_day(rec.data_dir) == marker
+    assert rec.publishes == [rec.data_dir / "serving"]
+    assert rec.cleanups == [rec.data_dir]
+    events_cleanup.assert_called_once_with(rec.data_dir, TODAY.date())
+    assert "Disk space check failed" in caplog.text
+    assert f"deferring build of {YESTERDAY}" in caplog.text
 
 
 def test_failed_day_stops_catch_up_and_is_retried(
@@ -196,16 +266,20 @@ def test_failed_upload_does_not_stop_the_run_and_is_retried(
 
 
 def test_failed_retention_is_logged_and_does_not_raise(
-    rec: Recorder, caplog: pytest.LogCaptureFixture
+    rec: Recorder, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A retention error is logged and does not escape ``run_once``."""
+    """Both retention steps run and report failures independently."""
     _write_marker(rec.data_dir, YESTERDAY)
     rec.cleanup_error = OSError("disk")
+    monkeypatch.setattr(
+        daily_runner, "cleanup_events", Mock(side_effect=OSError("events"))
+    )
 
     with caplog.at_level(logging.ERROR):
         assert rec.run() == []
 
     assert "Raw retention failed: OSError: disk" in caplog.text
+    assert "Event retention failed: OSError: events" in caplog.text
 
 
 def test_first_start_without_marker_builds_only_yesterday(rec: Recorder) -> None:
@@ -349,16 +423,30 @@ def test_loop_uses_stop_event_wait_by_default() -> None:
     assert len(calls) == 1
 
 
-def test_main_rejects_invalid_retention_days(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("AFIR_RAW_RETENTION_DAYS", "0"),
+        ("AFIR_EVENTS_RETENTION_DAYS", "0"),
+        ("AFIR_EVENTS_RETENTION_DAYS", "-3"),
+        ("AFIR_EVENTS_RETENTION_DAYS", "1.5"),
+        ("AFIR_MIN_FREE_GB", "nan"),
+    ],
+)
+def test_main_rejects_invalid_storage_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    variable: str,
+    value: str,
 ) -> None:
-    """``main`` exits with 2 on an invalid ``AFIR_RAW_RETENTION_DAYS``."""
-    monkeypatch.setenv("AFIR_RAW_RETENTION_DAYS", "0")
+    """``main`` exits with 2 for invalid storage settings."""
+    monkeypatch.setenv(variable, value)
 
     with caplog.at_level(logging.ERROR):
         assert main(["--data-dir", str(tmp_path)]) == 2
 
-    assert "AFIR_RAW_RETENTION_DAYS" in caplog.text
+    assert variable in caplog.text
 
 
 @pytest.mark.parametrize("shapefile_type", ["file", "missing", "directory"])

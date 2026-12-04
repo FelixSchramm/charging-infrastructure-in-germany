@@ -65,6 +65,7 @@ from etl.afir.output import (
     _SITES_FILE,
     DAILY_SCHEMA,
     STATE_SCHEMA,
+    _events_file_path,
     _fsync_dir,
     _staging_dir,
     merge_daily,
@@ -584,23 +585,6 @@ def _discover_dynamic_offers(
     return {
         offer_id: files_by_offer.get(offer_id, []) for offer_id in sorted(offer_ids)
     }
-
-
-def _events_file_path(data_dir: Path, day: date) -> Path:
-    """Return the ``afir_events`` Parquet file path for one Berlin day.
-
-    :param data_dir: pipeline data directory
-    :param day: ``Europe/Berlin`` calendar day
-    :return: path under ``curated/afir_events/year=YYYY/month=MM/``
-    """
-    return (
-        data_dir
-        / "curated"
-        / "afir_events"
-        / f"year={day:%Y}"
-        / f"month={day:%m}"
-        / f"events_{day.isoformat()}.parquet"
-    )
 
 
 def _write_last_built_day(data_dir: Path, day: date) -> None:

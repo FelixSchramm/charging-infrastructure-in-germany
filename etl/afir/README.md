@@ -55,7 +55,7 @@ Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusamm
 | `AFIR_POLL_SECONDS` | `30` | Pause zwischen zwei Pull-Durchgängen (ganze Zahl ≥ 1) |
 | `AFIR_MAX_PACKAGES_PER_DRAIN` | `500` | Paketlimit je Abo und Durchgang (ganze Zahl ≥ 1) |
 | `AFIR_CURSOR_MAX_AGE_MIN` | `60` | ein gespeicherter Zeiger, dessen letzte Bestätigung länger her ist, wird zurückgesetzt (ganze Zahl ≥ 1, Minuten; [Zeiger](#zeiger-je-abo-collectorstatepy)) |
-| `AFIR_MIN_FREE_GB` | `10` | Mindest-Freispeicher in GiB (`1024³` Bytes) für Rohdatenschreibvorgänge; darunter pausiert der Collector Rohdaten und Zeiger und warnt in jedem Durchgang ([Aufbewahrung](#aufbewahrung-der-rohdaten-retentionpy)) |
+| `AFIR_MIN_FREE_GB` | `10` | Mindest-Freispeicher in GiB (`1024³` Bytes) für Rohdatenschreibvorgänge und die [Tagesaufbereitung](#tagesdienst-daily_runnerpy) |
 
 Die echte Abo-Liste liegt nie im Repository (`subscriptions.json` steht in `.gitignore`), sondern auf dem Betriebsrechner. Vorlage mit drei fiktiven Einträgen: [`deploy/subscriptions.example.json`](deploy/subscriptions.example.json). `load_subscriptions(path)` erwartet ein JSON-Array von Objekten:
 
@@ -449,13 +449,13 @@ Der Qualitätsbericht macht sichtbar, welche Betreiber brauchbare Daten liefern 
 
 ## Aufbewahrung der Rohdaten (`retention.py`)
 
-Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). `retention.py` löscht alte Rohdatenpartitionen nach der Aufbereitung; `curated/`, `serving/` und `state/` werden nie automatisch gelöscht. Aufruf über `python -m etl.afir.retention [--dry-run] [--data-dir <Pfad>]` sowie automatisch am Ende jedes Tageslaufs (#88).
+Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). `retention.py` löscht alte Rohdatenpartitionen nach der Aufbereitung. Aufruf über `python -m etl.afir.retention [--dry-run] [--data-dir <Pfad>]` sowie automatisch am Ende jedes Tageslaufs (#88).
 
 | Funktion / Konstante | Zweck |
 |---|---|
 | `cleanup_raw(data_dir, *, retention_days=None, dry_run=False, now=None)` | prüft `raw/afir/{dyn,stat,fetchlog}/.../date=<UTC>/` und löscht abgelaufene, vollständig aufbereitete Partitionen; liefert `RetentionResult(deleted, kept, bytes_freed, dry_run, last_built_day, cutoff_utc_day)` |
 | `berlin_days_for_utc_day(utc_day)` | liefert `(first_berlin_day, last_berlin_day)` für einen UTC-Kalendertag in `Europe/Berlin` |
-| `read_last_built_day(data_dir)` | liest das ISO-Datum (`YYYY-MM-DD`) aus `state/last_built_day`; fehlt die Datei oder ist sie ungültig, liefert die Funktion `None` (fail-closed: es wird nichts gelöscht) |
+| `read_last_built_day(data_dir)` | liest das ISO-Datum (`YYYY-MM-DD`) aus `state/last_built_day`; bei fehlender oder ungültiger Datei liefert die Funktion `None` und schützt damit die Rohdaten |
 | `resolve_retention_days(env=None, retention_days=None)` | liest `AFIR_RAW_RETENTION_DAYS` (Standard `14`, ganze Zahl ≥ 1; sonst `ConfigError`, CLI Exit-Code `2`) |
 
 **Regeln:**
@@ -464,6 +464,12 @@ Rohdaten wachsen auf `hal` um etwa 0,2 GB pro Tag (Startwert 14 Tage ≈ 3 GB). 
 - **Berliner Tagesüberlappung (`state/last_built_day`):** Da `Europe/Berlin` ganzjährig vor UTC liegt (UTC+1 / UTC+2), berührt jeder UTC-Tag `U` sowohl den Berliner Tag `U` als auch den Berliner Folgetag `U + 1` (ab 22:00 bzw. 23:00 UTC). Eine UTC-Partition wird daher **nur** gelöscht, wenn `last_built_day >= U + 1`. Fehlt `state/last_built_day` oder ist die Datei defekt, wird nichts gelöscht.
 - **Neuestes statisches Paket je Angebot:** Unter `raw/afir/stat/offer_id=<offer_id>/` wird die jeweils neueste bereits aufbereitete `date=<UTC>`-Partition mit mindestens einem lesbaren Rohpaket (`*.jsonl.gz` mit gültigem, nicht-leerem Datensatz) nie gelöscht, auch wenn sie älter als `AFIR_RAW_RETENTION_DAYS` ist (Stammdaten ändern sich selten, werden aber für spätere Tagesläufe und Nachholvorgänge gebraucht). Leere oder beschädigte `date=<UTC>`-Verzeichnisse ohne lesbares Paket zählen nicht und verdrängen keinen älteren gültigen Stand.
 - **Probelauf (`--dry-run`):** Protokolliert alle löschbaren Partitionen und ihre Byte-Größe, entfernt aber nichts auf der Platte. Symlinks, fremde Verzeichnisnamen und alles außerhalb von `raw/afir/{dyn,stat,fetchlog}` bleiben unberührt.
+
+### Optionale Aufbewahrung der Ereignisse
+
+Mit leerem oder fehlendem `AFIR_EVENTS_RETENTION_DAYS` behält der Tagesdienst alle Ereignisse. Eine ganze Zahl ≥ 1 aktiviert `cleanup_events(data_dir, today)` nach der Rohdaten-Aufbewahrung. Ein Berliner Kalendertag ist löschbar, wenn er strikt älter als die Frist ist und sein `curated/afir_daily/date=YYYY-MM-DD/daily.parquet` vorliegt. Die Löschung erfasst `curated/afir_events/date=YYYY-MM-DD/` und die einzelne Tagesdatei `curated/afir_events/year=YYYY/month=MM/events_YYYY-MM-DD.parquet`.
+
+Der Tagesdienst führt die vollständige Historie in `curated/afir_daily/` und `serving/` fort. Der Aufruf `python -m etl.afir.retention` gilt für Rohdaten.
 
 ## Tagesaufbereitung (`build_day.py`)
 
@@ -491,29 +497,29 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 
 ## Tagesdienst (`daily_runner.py`)
 
-`daily_runner.py` ist der Dauerdienst auf `hal` (Compose-Dienst `afir-daily`, #88): Er ruft `build_day`, `publish_serving` und `cleanup_raw` in der richtigen Reihenfolge auf und holt verpasste Tage nach. Aufruf über `python -m etl.afir.daily_runner [--data-dir <Pfad>]`; der Dienst läuft bis `SIGTERM`/`SIGINT` und beendet sich dann sauber (Exit-Code `0`).
+`daily_runner.py` ist der Dauerdienst auf `hal` (Compose-Dienst `afir-daily`, #88). Er holt verpasste Tage nach, lädt die Serving-Dateien hoch und wendet die Aufbewahrung an. Aufruf über `python -m etl.afir.daily_runner [--data-dir <Pfad>]`. Der Dienst läuft bis `SIGTERM`/`SIGINT` und beendet sich dann sauber (Exit-Code `0`).
 
 | Funktion / Konstante | Zweck |
 |---|---|
 | `run_once(data_dir, current, *, build_fn, publish_fn, cleanup_fn)` | ein Durchgang: Tage nachholen, einmal hochladen, Aufbewahrung; liefert die in diesem Durchgang aufbereiteten Tage (älteste zuerst). Die drei Funktionen sind austauschbar für Tests |
 | `run_loop(data_dir, *, now, wait, stop_event, run_fn)` | ruft `run_once` beim Start und danach täglich zu `RUN_TIME`; Uhr (`now`) und Warten (`wait`) sind austauschbar, standardmäßig wartet `stop_event.wait` und weckt bei einem Beenden-Signal sofort auf |
 | `RUN_TIME` | Termin `03:30` Uhr `Europe/Berlin` |
-| `main(argv, *, now, wait)` | CLI: `--data-dir` hat Vorrang vor `AFIR_DATA_DIR` (Standard `/data`); Exit-Code `2` bei ungültigem `AFIR_RAW_RETENTION_DAYS` |
+| `main(argv, *, now, wait)` | `--data-dir` hat Vorrang vor `AFIR_DATA_DIR` (Standard `/data`). Ungültige Speichereinstellungen führen zu Exit-Code `2` |
 
 **Ablauf je Durchgang:**
 
-1. **Nachholen:** `yesterday` ist der Vortag in `Europe/Berlin`. Aufbereitet werden alle Tage von `state/last_built_day` + 1 bis `yesterday`, die älteste zuerst, jeweils mit `build_day`. Ist die Marke schon `yesterday` oder neuer, gibt es nichts zu tun.
+1. **Nachholen.** Der Dienst verarbeitet die Tage von `state/last_built_day` + 1 bis zum gestrigen Berliner Kalendertag in aufsteigender Reihenfolge. Vor jedem `build_day` prüft er den freien Platz auf `AFIR_DATA_DIR` mit demselben Wächter wie der Collector (`AFIR_MIN_FREE_GB`, Standard 10 GiB). Zu wenig Platz oder eine fehlgeschlagene Messung führt zu einer `WARNING` und beendet das Nachholen für diesen Durchgang. Upload und Aufbewahrung laufen anschließend.
 2. **Fehler an einem Tag:** Ein Fehler (jede Ausnahme) wird mit Traceback geloggt und beendet das Nachholen. Spätere Tage werden nicht versucht, also wird nie ein Tag übersprungen; `state/last_built_day` bleibt auf dem letzten fertigen Tag, und der nächste Termin beginnt wieder mit dem fehlgeschlagenen Tag.
 3. **Upload einmal:** `publish_serving(<data_dir>/serving)` läuft genau einmal je Durchgang, nicht je Tag. `build_day` rechnet die Serving-Dateien nach jedem Tag selbst neu, der Dienst rechnet sie nicht noch einmal. Jede Ausnahme (`ValueError` aus der Plausibilitätsprüfung oder wegen leerer Dateien vor dem ersten aufbereiteten Tag, `ConfigError`, `FileNotFoundError`, Fehler von boto) wird nur geloggt; sie hält weder den Dienst noch `state/last_built_day` auf. Weil der Upload bei **jedem** Durchgang läuft, auch ohne neu aufbereiteten Tag, wird ein fehlgeschlagener Upload beim nächsten Termin wiederholt. Ohne `AFIR_R2_BUCKET` überspringt `publish_serving` den Upload ohne Fehler.
-4. **Aufbewahrung:** `cleanup_raw(<data_dir>)` (#83) läuft danach immer; ein Fehler wird geloggt und beendet den Dienst nicht. Nach einem fehlgeschlagenen Tag schützt `state/last_built_day` die ungebauten Rohdaten.
+4. **Aufbewahrung.** `cleanup_raw(<data_dir>)` (#83) schützt die Rohdaten für aufgeschobene oder fehlgeschlagene Tage anhand von `state/last_built_day`. Mit `AFIR_EVENTS_RETENTION_DAYS` bereinigt der Dienst außerdem die Ereignisse. Fehler protokolliert er pro Aufbewahrungsschritt.
 
 **Regeln:**
 
 - **Erster Start:** Fehlt `state/last_built_day`, wird nur der gestrige Tag aufbereitet, weil der Beginn der Rohdaten unbekannt ist. Ältere Tage vorher mit `python -m etl.afir.build_day --date ... --until ...` nachrechnen. Das ist nicht nur für eine lückenlose Reihe nötig: Setzt der Lauf die Marke auf gestern, darf die Aufbewahrung im selben Durchgang nie aufbereitete Rohdaten löschen, die älter als `AFIR_RAW_RETENTION_DAYS` sind.
-- **Beschädigte Marke:** Existiert `state/last_built_day`, ist aber nicht lesbar oder kein Datum, loggt der Dienst einen Fehler und rechnet nichts, damit keine Lücke unbemerkt bleibt. Upload und Aufbewahrung laufen trotzdem (die Aufbewahrung löscht bei unlesbarer Marke nichts).
+- **Beschädigte Marke.** Eine unlesbare oder ungültige `state/last_built_day` führt zu einem Fehler im Log, setzt das Nachholen aus und schützt die Rohdaten. Der Dienst versucht den Upload und prüft konfigurierte Ereignisfristen anhand der Tagesdateien.
 - **Termin und Sommerzeit:** Der nächste Termin ist das nächste `03:30` in `Europe/Berlin`; die Wartezeit wird in UTC berechnet und beträgt am Tag der Umstellung 23 bzw. 25 Stunden. `03:30` liegt nie in der Umstellungsstunde. Wacht der Dienst kurz vor dem Termin auf, läuft der Durchgang einfach früher; er ist wiederholbar, weil `build_day` Tage ersetzt statt anzuhängen.
 - **Beenden:** Ein Beenden-Signal wirkt zwischen zwei Durchgängen sofort. Mitten im Durchgang ist ein Abbruch (`SIGKILL` nach `stop_grace_period`) unkritisch, weil `build_day` seine Ausgaben atomar schreibt und `state/last_built_day` zuletzt.
-- **Konfiguration:** Der Dienst liest `AFIR_DATA_DIR`, `AFIR_CURSOR_MAX_AGE_MIN` (für `build_day`), `AFIR_RAW_RETENTION_DAYS` (#83) und `AFIR_R2_*` (#94). Er braucht weder Zertifikat noch Abo-Liste. Ein ungültiges `AFIR_RAW_RETENTION_DAYS` bricht schon beim Start ab, nicht erst beim ersten nächtlichen Durchgang.
+- **Konfiguration.** Der Dienst liest `AFIR_DATA_DIR`, `AFIR_CURSOR_MAX_AGE_MIN` (für `build_day`) und `AFIR_R2_*` (#94). Beim Start validiert er `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS` (#83) und `AFIR_EVENTS_RETENTION_DAYS` (#131).
 - Der Dienst prüft beim Start die Lesbarkeit von `VG250_KRS.shp` und den Begleitdateien `.shx`, `.dbf`, `.prj` und `.cpg` am Pfad aus `sites.py`. Bei einem Lesefehler schreibt er `Cannot read district shapefile` als `WARNING` mit dem betroffenen Pfad und startet den Tageslauf.
 - **BNetzA-Verknüpfung:** `sites.py` (#86) liest das BNetzA-Register mit den `R2_*`-Variablen (nicht `AFIR_R2_*`). Setzt der Compose-Dienst sie nicht, bleiben die BNetzA-Spalten in `afir_sites` leer (siehe „Kreiszuordnung“).
 
@@ -521,6 +527,6 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 
 - `deploy/Dockerfile`: baut auf `python:3.13-slim` (ARM64-tauglich für Raspberry Pi 5 / `hal`), installiert die fixierten Laufzeitabhängigkeiten per `uv sync --frozen --no-dev` aus `pyproject.toml`/`uv.lock` und läuft als unprivilegierter Benutzer `afir` (UID 1000).
 - `deploy/Dockerfile.dockerignore` begrenzt den Build-Kontext auf `pyproject.toml`, `uv.lock` und den Python-Code unter `etl/` und schließt lokale `.env`-Dateien, Schlüssel und Tests aus.
-- `deploy/docker-compose.yml` definiert `afir-collector` (`restart: unless-stopped`) und `afir-receiver` (`restart: always`, nur im internen Netz auf Port `8080`, Healthcheck auf `/health`), beide mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` (#88, gleiches Image, Befehl `python -m etl.afir.daily_runner`, `restart: unless-stopped`) mountet das Datenverzeichnis und bindet das VG250-Verzeichnis schreibgeschützt ein (#130). Er bekommt `AFIR_RAW_RETENTION_DAYS`, `AFIR_CURSOR_MAX_AGE_MIN` und `AFIR_R2_*` aus der `.env` und ist auf `1.0` CPU und `1G` RAM begrenzt (Startwert, wird in #92 geprüft).
-- `deploy/.env.example` ist die Vorlage für die Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`) mit den Vorgaben für den [Übergangsbetrieb auf der microSD](deploy/RUNBOOK.md#übergangsbetrieb-auf-der-microsd).
+- `deploy/docker-compose.yml` definiert `afir-collector` (`restart: unless-stopped`) und `afir-receiver` (`restart: always`, nur im internen Netz auf Port `8080`, Healthcheck auf `/health`), beide mit Bind-Mount `${AFIR_HOST_DATA_DIR}:/data`, schreibgeschütztem Secrets-Mount `${AFIR_HOST_SECRETS_DIR}:/secrets:ro`, CPU-/RAM-Limits (`1.0` CPU, `512M` RAM) zum Schutz parallel laufender Dienste wie Pi-hole sowie Log-Rotation (`json-file`, 5 × 10 MB). Der Tagesdienst `afir-daily` (#88, gleiches Image, Befehl `python -m etl.afir.daily_runner`, `restart: unless-stopped`) mountet das Datenverzeichnis und bindet das VG250-Verzeichnis schreibgeschützt ein (#130). Er bekommt `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_EVENTS_RETENTION_DAYS`, `AFIR_CURSOR_MAX_AGE_MIN` und `AFIR_R2_*` aus der `.env` und ist auf `1.0` CPU und `1G` RAM begrenzt (Startwert, wird in #92 geprüft).
+- `deploy/.env.example` ist die Vorlage für die Umgebungsvariablen (Host-Pfade, Container-Pfade, `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`, `AFIR_MAX_PACKAGES_PER_DRAIN`, `AFIR_CURSOR_MAX_AGE_MIN`, `AFIR_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS`, `AFIR_EVENTS_RETENTION_DAYS`, `AFIR_PUSH_TOKEN`, `AFIR_RECEIVER_PORT` und `AFIR_R2_*`) mit den Vorgaben für den [Übergangsbetrieb auf der microSD](deploy/RUNBOOK.md#übergangsbetrieb-auf-der-microsd).
 - [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md): Betriebsanleitung für `hal` (Zertifikat, Einrichtung, Pull-Collector, Push-Empfänger, Tagesdienst, Speicher, Fehlersuche und Backup).

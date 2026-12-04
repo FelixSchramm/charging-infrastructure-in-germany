@@ -214,40 +214,54 @@ def _disk_usage_target(path: Path) -> Path:
     return candidate
 
 
-def _low_disk_error(config: CollectorConfig) -> str | None:
-    """Check whether free space on ``config.data_dir`` is below ``AFIR_MIN_FREE_GB``.
+def low_disk_error(data_dir: Path, min_free_gb: float, *, skipped: str) -> str | None:
+    """Check whether free space on ``data_dir`` is below ``AFIR_MIN_FREE_GB``.
 
     Logs a clear warning whenever free space is below the configured threshold
     (or cannot be determined) so operators spot storage pressure on every cycle.
 
-    :param config: collector settings (``data_dir`` and ``min_free_gb``)
-    :return: short error string for the fetch log when space is too low,
-        otherwise ``None``
+    :param data_dir: configured data directory
+    :param min_free_gb: minimum free space in GiB
+    :param skipped: description of the action being skipped for the warning
+    :return: short error string when space is too low or unknown, otherwise ``None``
     """
     try:
-        target = _disk_usage_target(config.data_dir)
+        target = _disk_usage_target(data_dir)
         free_bytes = shutil.disk_usage(target).free
     except OSError as exc:
         logger.warning(
-            "Disk space check failed for %s (%s); skipping raw writes and "
-            "keeping cursors unchanged",
-            config.data_dir,
+            "Disk space check failed for %s (%s); %s",
+            data_dir,
             exc,
+            skipped,
         )
         return f"disk space check failed: {type(exc).__name__}"
 
-    if free_bytes >= config.min_free_gb * BYTES_PER_GB:
+    if free_bytes >= min_free_gb * BYTES_PER_GB:
         return None
 
     free_gb = free_bytes / BYTES_PER_GB
     logger.warning(
-        "Low disk space on %s: %.2f GiB free, below AFIR_MIN_FREE_GB (%.2f GiB); "
-        "skipping raw writes and keeping cursors unchanged",
-        config.data_dir,
+        "Low disk space on %s: %.2f GiB free, below AFIR_MIN_FREE_GB (%.2f GiB); %s",
+        data_dir,
         free_gb,
-        config.min_free_gb,
+        min_free_gb,
+        skipped,
     )
-    return f"low disk space ({free_gb:.2f} GiB free < {config.min_free_gb:g} GiB)"
+    return f"low disk space ({free_gb:.2f} GiB free < {min_free_gb:g} GiB)"
+
+
+def _low_disk_error(config: CollectorConfig) -> str | None:
+    """Check disk space before the collector writes raw data or updates cursors.
+
+    :param config: collector settings
+    :return: short error string for the fetch log, or ``None`` if writes can proceed
+    """
+    return low_disk_error(
+        config.data_dir,
+        config.min_free_gb,
+        skipped="skipping raw writes and keeping cursors unchanged",
+    )
 
 
 def drain_subscription(

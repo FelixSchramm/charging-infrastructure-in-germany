@@ -105,7 +105,17 @@ def _env_positive_int(env: Mapping[str, str], name: str, default: int) -> int:
     :return: parsed integer, at least 1
     :raises ConfigError: if the value is not an integer or smaller than 1
     """
-    raw = _env_text(env, name, str(default))
+    return _positive_int(_env_text(env, name, str(default)), name)
+
+
+def _positive_int(raw: str, name: str) -> int:
+    """Validate a positive integer configuration value.
+
+    :param raw: value to parse
+    :param name: setting name for errors
+    :return: parsed integer, at least 1
+    :raises ConfigError: if the value is not an integer or smaller than 1
+    """
     try:
         value = int(raw)
     except ValueError:
@@ -132,6 +142,17 @@ def _env_positive_float(env: Mapping[str, str], name: str, default: float) -> fl
     if not math.isfinite(value) or value <= 0:
         raise ConfigError(f"{name} must be greater than 0, got {raw!r}")
     return value
+
+
+def resolve_min_free_gb(env: Mapping[str, str] | None = None) -> float:
+    """Read the minimum free disk space shared by the collector and daily runner.
+
+    :param env: environment mapping; defaults to ``os.environ``
+    :return: minimum free space in GiB
+    :raises ConfigError: if ``AFIR_MIN_FREE_GB`` is invalid
+    """
+    source = os.environ if env is None else env
+    return _env_positive_float(source, "AFIR_MIN_FREE_GB", DEFAULT_MIN_FREE_GB)
 
 
 def load_config(
@@ -164,7 +185,7 @@ def load_config(
         cursor_max_age_min=_env_positive_int(
             env, "AFIR_CURSOR_MAX_AGE_MIN", DEFAULT_CURSOR_MAX_AGE_MIN
         ),
-        min_free_gb=_env_positive_float(env, "AFIR_MIN_FREE_GB", DEFAULT_MIN_FREE_GB),
+        min_free_gb=resolve_min_free_gb(env),
     )
 
 

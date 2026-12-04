@@ -1,4 +1,4 @@
-"""Raw-data retention for the AFIR pipeline.
+"""Raw-data and optional event retention for the AFIR pipeline.
 
 Deletes UTC day directories under ``raw/afir/{dyn,stat,fetchlog}/.../date=<UTC>/``
 strictly older than ``AFIR_RAW_RETENTION_DAYS`` (default 14), **only** when every
@@ -9,8 +9,8 @@ The newest static package directory per offer is never deleted even when older
 than the retention window, because master data changes rarely and is needed for
 ``refill_point_idg -> evse_id`` resolution on subsequent days.
 
-Directories outside ``raw/afir/{dyn,stat,fetchlog}`` (in particular ``curated/``,
-``serving/`` and ``state/``) are never modified or deleted.
+Event retention applies ``AFIR_EVENTS_RETENTION_DAYS`` to Berlin days in
+``curated/afir_events`` with a corresponding ``afir_daily`` output.
 """
 
 from __future__ import annotations
@@ -26,8 +26,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError
+from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError, _positive_int
 from etl.afir.collector.raw import RAW_DIR, iter_raw
+from etl.afir.output import _DAILY_FILE, _EVENTS_DIR, _events_file_path
 
 __all__ = [
     "BERLIN_TZ",
@@ -37,9 +38,11 @@ __all__ = [
     "RetentionResult",
     "berlin_days_for_utc_day",
     "build_parser",
+    "cleanup_events",
     "cleanup_raw",
     "main",
     "read_last_built_day",
+    "resolve_events_retention_days",
     "resolve_retention_days",
 ]
 
@@ -120,18 +123,24 @@ def resolve_retention_days(
         return retention_days
 
     source = os.environ if env is None else env
-    raw = source.get("AFIR_RAW_RETENTION_DAYS", "").strip()
+    name = "AFIR_RAW_RETENTION_DAYS"
+    raw = source.get(name, "").strip()
     if not raw:
         return DEFAULT_RETENTION_DAYS
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ConfigError(
-            f"AFIR_RAW_RETENTION_DAYS must be an integer, got {raw!r}"
-        ) from None
-    if value < 1:
-        raise ConfigError(f"AFIR_RAW_RETENTION_DAYS must be at least 1, got {value}")
-    return value
+    return _positive_int(raw, name)
+
+
+def resolve_events_retention_days(env: Mapping[str, str] | None = None) -> int | None:
+    """Read the optional retention period for curated events.
+
+    :param env: environment mapping; defaults to ``os.environ``
+    :return: positive number of days to retain, or ``None`` to keep all events
+    :raises ConfigError: if a non-empty value is not an integer >= 1
+    """
+    source = os.environ if env is None else env
+    name = "AFIR_EVENTS_RETENTION_DAYS"
+    raw = source.get(name, "").strip()
+    return _positive_int(raw, name) if raw else None
 
 
 def read_last_built_day(data_dir: Path | str) -> date | None:
@@ -184,8 +193,8 @@ def _iter_date_dirs(parent: Path) -> list[tuple[date, Path]]:
     Symlinks and malformed names are ignored so unrelated paths are never
     touched.
 
-    :param parent: directory expected to hold ``date=<UTC>`` partitions
-    :return: list of ``(utc_day, path)`` sorted by ``utc_day``
+    :param parent: directory expected to hold date partitions
+    :return: list of ``(day, path)`` sorted by ``day``
     """
     if not parent.is_dir() or parent.is_symlink():
         return []
@@ -198,11 +207,11 @@ def _iter_date_dirs(parent: Path) -> list[tuple[date, Path]]:
             if match is None:
                 continue
             try:
-                utc_day = date.fromisoformat(match.group(1))
+                day = date.fromisoformat(match.group(1))
             except ValueError:
                 logger.warning("Ignoring invalid date directory %s", entry.path)
                 continue
-            found.append((utc_day, Path(entry.path)))
+            found.append((day, Path(entry.path)))
     found.sort(key=lambda item: item[0])
     return found
 
@@ -406,6 +415,52 @@ def cleanup_raw(
         last_built_day=last_built_day,
         cutoff_utc_day=cutoff_utc_day,
     )
+
+
+def cleanup_events(data_dir: Path, today: date) -> None:
+    """Remove expired events for Berlin dates already present in ``afir_daily``.
+
+    The atomically published ``daily.parquet`` is the evidence for that day.
+    Delete only the matching date directory or the single file in its month.
+
+    :param data_dir: pipeline data directory
+    :param today: current calendar date in ``Europe/Berlin``
+    :raises ConfigError: if ``AFIR_EVENTS_RETENTION_DAYS`` is invalid
+    :raises OSError: if an event partition cannot be removed
+    """
+    retention_days = resolve_events_retention_days()
+    if retention_days is None:
+        return
+
+    events_dir = data_dir / _EVENTS_DIR
+    curated = events_dir.parent
+    if curated.is_symlink() or events_dir.is_symlink() or not events_dir.is_dir():
+        return
+
+    for day, daily_dir in _iter_date_dirs(curated / "afir_daily"):
+        daily_file = daily_dir / _DAILY_FILE
+        if (
+            (today - day).days <= retention_days
+            or daily_file.is_symlink()
+            or not daily_file.is_file()
+        ):
+            continue
+
+        event_partition = events_dir / daily_dir.name
+        if not event_partition.is_symlink() and event_partition.is_dir():
+            shutil.rmtree(event_partition)
+            logger.info("Deleted event partition %s", event_partition)
+
+        event_file = _events_file_path(data_dir, day)
+        month_dir = event_file.parent
+        if (
+            not month_dir.parent.is_symlink()
+            and not month_dir.is_symlink()
+            and not event_file.is_symlink()
+            and event_file.is_file()
+        ):
+            event_file.unlink(missing_ok=True)
+            logger.info("Deleted event file %s", event_file)
 
 
 def build_parser() -> argparse.ArgumentParser:

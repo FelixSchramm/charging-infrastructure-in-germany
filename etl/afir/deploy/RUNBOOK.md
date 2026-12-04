@@ -149,8 +149,8 @@ AFIR_MIN_FREE_GB=20
 ```
 
 Der Tagesdienst löscht bereits aufbereitete Rohdaten, die älter als sieben
-Tage sind. Unter 20 GiB freiem Speicher pausiert der Collector das Schreiben
-von Rohdaten.
+Tage sind. Unter 20 GiB freiem Speicher setzen der Collector das Schreiben
+von Rohdaten und der Tagesdienst die Tagesaufbereitung aus.
 
 Beim SSD-Umzug im Deploy-Verzeichnis die Namen der laufenden AFIR-Dienste
 notieren und die Dienste anhalten.
@@ -217,10 +217,11 @@ Dort diese Variablen setzen bzw. prüfen:
     `echo` oben einsetzen)
 - Für den Collector gelten `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
   (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
-  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`), `AFIR_MIN_FREE_GB` (Standard `10`,
-  siehe Abschnitt 6). Für die microSD setzt `.env.example` den Wert `20`.
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`). Collector und Tagesdienst teilen
+  `AFIR_MIN_FREE_GB` (Standard `10`, siehe Abschnitt 6). Für die microSD setzt
+  `.env.example` den Wert `20`.
 - Der Tagesdienst verwendet `AFIR_RAW_RETENTION_DAYS` (Standard `14`, für die microSD
-  `7`, siehe Abschnitt 5).
+  `7`) und `AFIR_EVENTS_RETENTION_DAYS` (Standard leer). [Aufbewahrung](#aufbewahrung)
 - **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
   genutzt wird; siehe Abschnitt 4).
 - **Cloudflare R2 (für den Tagesdienst #88/#94):** `AFIR_R2_ENDPOINT`,
@@ -474,11 +475,12 @@ zusammen. Er läuft dauerhaft und arbeitet beim Start und danach täglich um
 03:30 Uhr (Europe/Berlin, auch bei Sommer- und Winterzeit) drei Schritte ab:
 
 1. Alle Tage ab `state/last_built_day` + 1 bis gestern werden nacheinander mit
-   `build_day` aufbereitet (Nachholfunktion nach Strom- oder Netzausfall).
+   `build_day` aufbereitet (Nachholfunktion nach Strom- oder Netzausfall). Der
+   Dienst prüft den freien Speicher vor jedem Tag. [Speicher im Blick behalten](#6-speicher-im-blick-behalten)
 2. Danach werden die beiden Serving-Dateien **einmal** nach R2 hochgeladen
    (auch wenn mehrere Tage nachgeholt wurden).
-3. Zuletzt löscht die Aufbewahrung alte, schon aufbereitete Rohdaten
-   (`AFIR_RAW_RETENTION_DAYS`, Standard 14 Tage).
+3. Zuletzt wendet der Dienst die [Aufbewahrung](#aufbewahrung) auf Rohdaten
+   und bei gesetztem `AFIR_EVENTS_RETENTION_DAYS` auf Ereignisse an.
 
 ### Starten
 
@@ -520,8 +522,9 @@ die älter als `AFIR_RAW_RETENTION_DAYS` sind.
 - **Ohne `AFIR_R2_BUCKET`:** Der Upload wird übersprungen (Log-Hinweis, kein
   Fehler). Ist der Bucket gesetzt, aber eine andere `AFIR_R2_*`-Variable leer,
   steht deren Name im Log.
-- **Ungültiges `AFIR_RAW_RETENTION_DAYS`:** Der Dienst beendet sich sofort mit
-  Exit-Code 2 und einer Fehlermeldung im Log.
+- **Ungültige Speichereinstellung.** Bei einem ungültigen `AFIR_MIN_FREE_GB`,
+  `AFIR_RAW_RETENTION_DAYS` oder `AFIR_EVENTS_RETENTION_DAYS` beendet sich der
+  Tagesdienst sofort mit Exit-Code 2 und einer Fehlermeldung im Log.
 - **`Cannot read .../state/last_built_day`:** Die Marke ist beschädigt. Der Dienst
   rechnet dann nichts, damit keine Lücke unbemerkt bleibt. Den Inhalt prüfen
   (`cat /srv/afir/state/last_built_day`, erwartet wird ein Datum wie
@@ -583,8 +586,7 @@ docker compose --env-file ~/docker/afir/secrets/.env stop afir-daily
 ## 6. Speicher im Blick behalten
 
 Die Rohdaten wachsen laufend (besonders bei dynamischen Angeboten). Den
-Speicherplatz deshalb regelmäßig prüfen. Der Tagesdienst (Abschnitt 5) löscht
-alte, schon aufbereitete Rohdaten selbst.
+Speicherplatz deshalb regelmäßig prüfen.
 
 Fällt der freie Platz unter `AFIR_MIN_FREE_GB` (Standard 10 GiB), schreibt der
 Collector keine Rohdaten mehr und lässt die Zeiger unverändert. In jedem
@@ -593,13 +595,32 @@ Durchgang erscheint dann eine `WARNING` im Log und das Abrufprotokoll bekommt
 selbst weiter; in der Zwischenzeit verfallene Pakete lassen sich nicht
 nachholen.
 
-Den Probelauf der Aufbewahrung ohne Löschen starten (`--dry-run` listet nur
-auf, was gelöscht würde):
+Der Tagesdienst prüft dieselbe Grenze auf `AFIR_DATA_DIR` vor jedem Tag.
+Bei zu wenig Platz (`Low disk space`) oder einer fehlgeschlagenen Messung
+(`Disk space check failed`) nennt die Warnung den aufgeschobenen Tag. Der
+Dienst lädt anschließend die vorhandenen Serving-Dateien hoch und wendet die
+Aufbewahrung an. `state/last_built_day` schützt die Rohdaten aufgeschobener
+Tage für das nächste Nachholen.
+
+### Aufbewahrung
+
+`AFIR_RAW_RETENTION_DAYS` (Standard `14`, auf microSD `7`) begrenzt die
+Aufbewahrung für bereits aufbereitete Rohdaten. Bei leerem
+`AFIR_EVENTS_RETENTION_DAYS` behält der Tagesdienst alle Ereignisse. Eine positive
+ganze Zahl aktiviert die Löschung von Berliner Tagen, die strikt älter sind
+als die Frist und bereits eine `curated/afir_daily/date=YYYY-MM-DD/daily.parquet`
+haben. Die Ereignisse liegen unter `curated/afir_events/date=*` oder als
+einzelne Tagesdateien unter `curated/afir_events/year=*/month=*/`. Der Dienst
+führt die vollständige Historie in `curated/afir_daily/` und `serving/` fort.
+
+Der Probelauf zeigt an, welche Rohdaten die Aufbewahrung löschen würde.
 
 ```bash
 docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
   python -m etl.afir.retention --dry-run
 ```
+
+### Speicherverbrauch
 
 Freien Platz auf der SD-Karte bzw. Festplatte anzeigen (`df -h` listet alle
 Laufwerke und deren Auslastung in lesbaren Einheiten wie GB auf):

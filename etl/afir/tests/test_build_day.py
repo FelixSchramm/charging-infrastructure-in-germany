@@ -10,6 +10,7 @@ import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import geopandas as gpd
 import pandas as pd
@@ -23,6 +24,7 @@ from etl.afir.build_day import EVENT_SCHEMA, build_day, build_range, main
 from etl.afir.collector.client import FetchResult
 from etl.afir.collector.config import Subscription
 from etl.afir.collector.fetchlog import FetchLogResult, append_fetchlog
+from etl.afir.collector.main import BYTES_PER_GB
 from etl.afir.collector.raw import append_raw
 from etl.afir.coverage import day_bounds_utc
 from etl.afir.events import EVENT_COLUMNS
@@ -1333,6 +1335,11 @@ def test_daily_runner_checks_shapefile_index_before_district_enrichment(
     monkeypatch.setattr(daily_runner.bnetza_update, "SHAPEFILE", shapefile)
     monkeypatch.delenv("AFIR_R2_BUCKET", raising=False)
     monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("AFIR_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("AFIR_EVENTS_RETENTION_DAYS", raising=False)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _path: SimpleNamespace(free=50 * BYTES_PER_GB)
+    )
     _write_raw_bytes(
         tmp_path,
         _sub(STAT_OFFER, "stat"),
