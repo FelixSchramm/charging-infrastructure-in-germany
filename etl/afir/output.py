@@ -40,6 +40,7 @@ __all__ = [
 
 _KEY = ["offer_id", "evse_id"]
 _DAILY_FILE = "daily.parquet"
+_EVENTS_DIR = Path("curated") / "afir_events"
 _STATE_FILE = "state.parquet"
 _SITES_FILE = "sites.parquet"
 _STAGING_DIR = ".staging"
@@ -363,6 +364,22 @@ def _replace_partition(
         _publish_partition(staged_partition, partition)
         _fsync_dir(partition.parent)
     return partition / filename
+
+
+def _events_file_path(data_dir: Path, day: date) -> Path:
+    """Return the ``afir_events`` Parquet file path for one Berlin day.
+
+    :param data_dir: pipeline data directory
+    :param day: ``Europe/Berlin`` calendar day
+    :return: path under ``curated/afir_events/year=YYYY/month=MM/``
+    """
+    return (
+        data_dir
+        / _EVENTS_DIR
+        / f"year={day:%Y}"
+        / f"month={day:%m}"
+        / f"events_{day.isoformat()}.parquet"
+    )
 
 
 def write_daily(df: pd.DataFrame, base_path: Path | str, day: date | str) -> Path:
