@@ -73,7 +73,7 @@ from etl.afir.output import (
     write_sites,
     write_state,
 )
-from etl.afir.parser.parse_dynamic import _logged_without_container, parse_dynamic
+from etl.afir.parser.parse_dynamic import _reset_log_caches, parse_dynamic
 from etl.afir.parser.parse_static import (
     POINT_COLUMNS,
     _empty_points_df,
@@ -125,6 +125,7 @@ EVENT_SCHEMA = pa.schema(
         pa.field("price_minute", pa.float64()),
         pa.field("price_session", pa.float64()),
         pa.field("currency", pa.string()),
+        pa.field("tax_rate_assumed", pa.bool_(), nullable=False),
         pa.field("source", pa.string(), nullable=False),
     ]
 )
@@ -661,7 +662,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     :raises OSError: if an output file cannot be written
     """
     started = time.monotonic()
-    _logged_without_container.clear()
+    _reset_log_caches()
     partition_day = _parse_iso_day(day)
     base_dir = Path(data_dir)
     start_utc, end_utc = day_bounds_utc(partition_day)

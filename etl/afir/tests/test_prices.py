@@ -144,9 +144,11 @@ def test_point_without_a_price_has_no_values():
     result = daily_prices(events, None, DAY)
 
     row = _row(result)
-    assert all(pd.isna(row[column]) for column in DAILY_PRICE_COLUMNS[2:-1])
+    assert all(pd.isna(row[column]) for column in DAILY_PRICE_COLUMNS[2:-2])
     assert row["price_change_count"] == 0
+    assert bool(row["tax_rate_assumed"]) is False
     assert result["price_change_count"].dtype == "int64"
+    assert result["tax_rate_assumed"].dtype == "bool"
 
 
 def test_price_known_only_from_the_afternoon_ignores_the_time_before():
@@ -399,3 +401,36 @@ def test_accepts_the_output_of_build_events():
     # The next day starts from the carry-out and keeps the last price.
     next_day = daily_prices(events.iloc[:0], carry_out, date(2026, 12, 1))
     assert _row(next_day, "DE*SYA*E1001*2", "dynamic")["price_kwh_min"] == 0.62
+
+
+def test_tax_rate_assumed_flag_propagates_to_daily_prices():
+    """Daily row sets ``tax_rate_assumed`` when any active price used VAT fallback."""
+    assumed_events = _events(
+        (_at(DAY, 6), _price(kwh=0.595)),
+        (_at(DAY, 18), _price(kwh=0.595)),
+    )
+    assumed_events["tax_rate_assumed"] = [True, False]
+    result = daily_prices(assumed_events, None, DAY)
+    row = _row(result)
+    assert row["price_kwh_time_weighted"] == pytest.approx(0.595)
+    # Flipping tax_rate_assumed at identical gross price is not a price change.
+    assert row["price_change_count"] == 0
+    assert bool(row["tax_rate_assumed"]) is True
+
+    # Superseded zero-duration assumed price before midnight does not taint the day.
+    zero_dur = _events(
+        (_at(DAY, -1), _price(kwh=0.595)),
+        (_at(DAY, 0), _price(kwh=0.60)),
+    )
+    zero_dur["tax_rate_assumed"] = [True, False]
+    row_clean = _row(daily_prices(zero_dur, None, DAY))
+    assert row_clean["price_kwh_time_weighted"] == pytest.approx(0.60)
+    assert bool(row_clean["tax_rate_assumed"]) is False
+
+    # Mixed currencies clear amounts and reset tax_rate_assumed to False.
+    mixed = _events((_at(DAY, 12), _price(kwh=0.60, currency="CHF")))
+    mixed["tax_rate_assumed"] = [True]
+    carry_assumed = _carry(_price(kwh=0.595)).assign(tax_rate_assumed=True)
+    row_mixed = _row(daily_prices(mixed, carry_assumed, DAY))
+    assert pd.isna(row_mixed["price_kwh_time_weighted"])
+    assert bool(row_mixed["tax_rate_assumed"]) is False

@@ -22,14 +22,14 @@ FETCHED_AT = datetime(2026, 12, 1, 0, 5, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
-def _reset_without_container_log():
-    """Clear the containerless-package log cache around every test.
+def _reset_dynamic_log_caches():
+    """Clear dynamic parser one-time log caches around every test.
 
     :return: None
     """
-    parse_dynamic_mod._logged_without_container.clear()
+    parse_dynamic_mod._reset_log_caches()
     yield
-    parse_dynamic_mod._logged_without_container.clear()
+    parse_dynamic_mod._reset_log_caches()
 
 
 def _wrap_status(
@@ -547,11 +547,12 @@ def test_energy_rate_update_all_price_types_and_net_conversion(caplog):
         ],
     }
     doc = _wrap_status(point)
-    with caplog.at_level(logging.WARNING, logger="etl.afir.parser"):
-        df, _ = parse_dynamic(doc, offer_id="o-price", fetched_at=FETCHED_AT)
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser"):
+        df, info = parse_dynamic(doc, offer_id="o-price", fetched_at=FETCHED_AT)
 
     assert "Ignoring unsupported priceType='parkingFee'" in caplog.text
-    assert "without taxRate" in caplog.text
+    assert "Assumed default DE VAT rate" in caplog.text
+    assert info["skipped_price_types"] == {"parkingFee": 1}
     assert len(df) == 3
 
     by_rate = df.set_index("energy_rate_idg")
@@ -560,16 +561,73 @@ def test_energy_rate_update_all_price_types_and_net_conversion(caplog):
     assert r_net["price_minute"] == pytest.approx(0.24)
     assert r_net["price_session"] == pytest.approx(1.0)
     assert r_net["currency"] == "EUR"
+    assert bool(r_net["tax_rate_assumed"]) is False
 
     r_free = by_rate.loc["rate-free"]
     assert r_free["price_kwh"] == 0.0
     assert r_free["price_minute"] == 0.0
     assert r_free["price_session"] == 0.0
     assert r_free["currency"] == "EUR"
+    assert bool(r_free["tax_rate_assumed"]) is False
 
     r_notax = by_rate.loc["rate-notax"]
-    assert pd.isna(r_notax["price_session"])
+    assert r_notax["price_session"] == pytest.approx(3.57)
     assert r_notax["currency"] == "EUR"
+    assert bool(r_notax["tax_rate_assumed"]) is True
+
+
+@pytest.mark.parametrize(
+    ("tax_included", "tax_rate", "expected_gross", "expected_assumed"),
+    [
+        (True, None, 0.50, False),
+        (True, 19, 0.50, False),
+        (None, None, 0.50, False),
+        (None, 19, 0.50, False),
+        (False, 19, 0.595, False),
+        (False, 7, 0.535, False),
+        (False, None, 0.595, True),
+    ],
+)
+def test_dynamic_tax_combinations_and_skipped_price_counts(
+    tax_included, tax_rate, expected_gross, expected_assumed
+):
+    """Cover dynamic ``taxIncluded`` true/false/missing, ``taxRate``, and skipped types.
+
+    :param tax_included: ``taxIncluded`` JSON value, or ``None`` to omit
+    :param tax_rate: ``taxRate`` JSON value, or ``None`` to omit
+    :param expected_gross: expected gross kWh price
+    :param expected_assumed: expected ``tax_rate_assumed`` boolean
+    :return: None
+    """
+    price: dict[str, Any] = {"priceType": {"value": "pricePerKWh"}, "value": 0.50}
+    if tax_included is not None:
+        price["taxIncluded"] = tax_included
+    if tax_rate is not None:
+        price["taxRate"] = tax_rate
+
+    point = {
+        "reference": {"idG": "rp-1", "versionG": "1"},
+        "status": {"value": "available"},
+        "energyRateUpdate": [
+            {
+                "energyRateReference": {"idG": "rate-1"},
+                "applicableCurrency": ["EUR"],
+                "energyPrice": [
+                    price,
+                    {"priceType": {"value": "other"}, "value": 0.25},
+                    {"priceType": {"value": "other"}, "value": 0.30},
+                    {"value": 1.0},
+                ],
+            }
+        ],
+    }
+    df, info = parse_dynamic(
+        _wrap_status(point), offer_id="o-matrix", fetched_at=FETCHED_AT
+    )
+    row = df.iloc[0]
+    assert row["price_kwh"] == pytest.approx(expected_gross)
+    assert bool(row["tax_rate_assumed"]) is expected_assumed
+    assert info["skipped_price_types"] == {"missing": 1, "other": 2}
 
 
 # ---------------------------------------------------------------------------

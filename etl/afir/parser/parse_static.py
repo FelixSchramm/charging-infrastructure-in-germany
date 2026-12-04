@@ -12,7 +12,10 @@ import json
 import logging
 import os
 import re
+from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -29,6 +32,26 @@ _NUMERIC_RE = re.compile(r"[0-9]+")
 EVSE_ID_SOURCE_EXPLICIT = "evse_id"
 EVSE_ID_SOURCE_FALLBACK = "untyped_external_id"
 EVSE_ID_SOURCE_IDG = "idg"
+
+DEFAULT_COUNTRY_CODE = "DE"
+# Standard VAT rates (%) by ISO 3166-1 alpha-2 country code for Germany and
+# neighboring countries, used when a net price omits ``taxRate`` (#134).
+COUNTRY_VAT_RATES: Mapping[str, float] = MappingProxyType(
+    {
+        "AT": 20.0,
+        "BE": 21.0,
+        "CH": 8.1,
+        "CZ": 21.0,
+        "DE": 19.0,
+        "DK": 25.0,
+        "FR": 20.0,
+        "LU": 17.0,
+        "NL": 21.0,
+        "PL": 23.0,
+    }
+)
+DEFAULT_VAT_RATE = COUNTRY_VAT_RATES[DEFAULT_COUNTRY_CODE]
+_MISSING_PRICE_TYPE = "missing"
 
 POINT_COLUMNS = [
     "offer_id",
@@ -64,6 +87,7 @@ TARIFF_COLUMNS = [
     "price_session_raw",
     "tax_included",
     "tax_rate",
+    "tax_rate_assumed",
     "from_minute",
     "to_minute",
     "valid_from_time",
@@ -361,6 +385,22 @@ def _extract_postcode(obj: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_country_code(obj: dict[str, Any]) -> str | None:
+    """Extract uppercased ``countryCode`` from a station or site address.
+
+    :param obj: station or site dict
+    :return: uppercase ISO country code (e.g. ``"DE"``), or ``None``
+    """
+    for loc in _iter_locations(obj):
+        ext = _as_dict(loc.get("locLocationExtensionG"))
+        facility = _as_dict(ext.get("FacilityLocation"))
+        address = _as_dict(facility.get("address"))
+        country = _non_empty_str(address.get("countryCode"))
+        if country is not None:
+            return country.upper()
+    return None
+
+
 def _extract_connectors(point: dict[str, Any]) -> tuple[float | None, str | None]:
     """Extract maximum connector power (kW) and comma-separated connector types.
 
@@ -408,32 +448,54 @@ def _to_gross_price(
     tax_included: bool | None,
     tax_rate: float | None,
     offer_id: str,
-) -> float | None:
+    *,
+    country_code: str | None = None,
+    warn_unknown_country: bool = True,
+) -> tuple[float | None, float | None, bool]:
     """Convert a raw price value to gross using ``taxIncluded`` and ``taxRate``.
 
     When ``taxIncluded`` is ``False``, the gross price is computed as
-    ``round(raw_value * (1 + tax_rate / 100), 4)``. Missing ``taxIncluded`` is
-    treated as already gross. If ``taxIncluded`` is ``False`` without a
-    ``taxRate``, returns ``None`` with a warning instead of mixing net into
-    gross prices.
+    ``round(raw_value * (1 + effective_tax_rate / 100), 4)``. Missing
+    ``taxIncluded`` is treated as already gross. If ``taxIncluded`` is ``False``
+    without a ``taxRate``, falls back to :data:`COUNTRY_VAT_RATES` for
+    ``country_code`` (defaulting to :data:`DEFAULT_COUNTRY_CODE`, ``"DE"`` =
+    19 %) and marks ``tax_rate_assumed = True``. If ``country_code`` is
+    explicitly set to a country absent from :data:`COUNTRY_VAT_RATES`, returns
+    ``(None, None, False)`` instead of guessing a foreign VAT rate.
 
     :param raw_value: raw numeric price from the payload
     :param tax_included: ``taxIncluded`` boolean, or ``None`` if omitted
     :param tax_rate: VAT percentage (e.g. ``19``), or ``None`` if omitted
     :param offer_id: offer identifier for warning logs
-    :return: gross price, or ``None``
+    :param country_code: ISO alpha-2 country code from the station/site address,
+        or ``None`` to default to :data:`DEFAULT_COUNTRY_CODE`
+    :param warn_unknown_country: whether to log a warning for an unknown country
+    :return: tuple ``(gross_price, effective_tax_rate, tax_rate_assumed)``
     """
     if raw_value is None:
-        return None
+        return None, tax_rate, False
     if tax_included is False:
-        if tax_rate is None:
-            logger.warning(
-                "Net price without taxRate for offer_id=%s; leaving gross price None",
-                offer_id,
-            )
-            return None
-        return round(raw_value * (1.0 + tax_rate / 100.0), 4)
-    return raw_value
+        if tax_rate is not None:
+            return round(raw_value * (1.0 + tax_rate / 100.0), 4), tax_rate, False
+        resolved_country = (
+            _non_empty_str(country_code) or DEFAULT_COUNTRY_CODE
+        ).upper()
+        fallback_rate = COUNTRY_VAT_RATES.get(resolved_country)
+        if fallback_rate is None:
+            if warn_unknown_country:
+                logger.warning(
+                    "Net price without taxRate for offer_id=%s and unknown "
+                    "country_code=%r; leaving gross price None",
+                    offer_id,
+                    resolved_country,
+                )
+            return None, None, False
+        return (
+            round(raw_value * (1.0 + fallback_rate / 100.0), 4),
+            fallback_rate,
+            True,
+        )
+    return raw_value, tax_rate, False
 
 
 def _extract_energy_rates(obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -507,6 +569,7 @@ def _new_tariff_row(
         "price_session_raw": None,
         "tax_included": None,
         "tax_rate": None,
+        "tax_rate_assumed": False,
         "from_minute": None,
         "to_minute": None,
         "valid_from_time": valid_from_time,
@@ -519,13 +582,15 @@ def _apply_tax_meta(
     row: dict[str, Any],
     tax_included: bool | None,
     tax_rate: float | None,
+    tax_rate_assumed: bool,
     offer_id: str,
 ) -> None:
-    """Record ``tax_included`` and ``tax_rate`` on a tariff row, warning on mismatch.
+    """Record ``tax_included``, ``tax_rate``, and ``tax_rate_assumed`` on a row.
 
     :param row: tariff row dictionary being populated
     :param tax_included: ``taxIncluded`` from the current ``energyPrice``
-    :param tax_rate: ``taxRate`` from the current ``energyPrice``
+    :param tax_rate: effective ``taxRate`` (explicit or assumed)
+    :param tax_rate_assumed: whether ``tax_rate`` came from the country fallback
     :param offer_id: offer identifier for warning logs
     :return: None
     """
@@ -545,6 +610,8 @@ def _apply_tax_meta(
                 "Conflicting taxRate values within one tariff row for offer_id=%s",
                 offer_id,
             )
+    if tax_rate_assumed:
+        row["tax_rate_assumed"] = True
 
 
 def _parse_rate_rows(
@@ -552,6 +619,11 @@ def _parse_rate_rows(
     offer_id: str,
     refill_point_idg: str | None,
     position_counter: dict[str | None, int],
+    *,
+    country_code: str | None = None,
+    skipped_price_types: Counter[str] | None = None,
+    assumed_vat_countries: Counter[str] | None = None,
+    unknown_vat_countries: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Expand one ad-hoc ``energyRate`` into one or more flat tariff rows.
 
@@ -563,6 +635,14 @@ def _parse_rate_rows(
     :param offer_id: offer identifier
     :param refill_point_idg: charging point ``idG``
     :param position_counter: mutable per-``energy_rate_idg`` counter for the point
+    :param country_code: ISO alpha-2 country code from the station/site address,
+        or ``None`` to default to :data:`DEFAULT_COUNTRY_CODE`
+    :param skipped_price_types: optional counter incremented once per skipped
+        ``energyPrice`` entry
+    :param assumed_vat_countries: optional counter of prices converted with a
+        fallback VAT rate, keyed by resolved country code
+    :param unknown_vat_countries: optional set tracking unknown country codes
+        already warned for this payload
     :return: list of tariff row dicts (empty if ``ratePolicy`` is not ``"adHoc"``)
     """
     rate_policy = _enum_value(rate.get("ratePolicy"))
@@ -618,47 +698,86 @@ def _parse_rate_rows(
         ordered_rows.append(row)
         return row
 
+    resolved_country = (_non_empty_str(country_code) or DEFAULT_COUNTRY_CODE).upper()
+
     for price in prices:
         price_type = _enum_value(price.get("priceType"))
+        if price_type not in (
+            "pricePerKWh",
+            "pricePerMinute",
+            "basePrice",
+            "flatRate",
+            "free",
+        ):
+            key = price_type if price_type is not None else _MISSING_PRICE_TYPE
+            if skipped_price_types is not None:
+                skipped_price_types[key] += 1
+            else:
+                logger.warning(
+                    "Ignoring unsupported priceType=%r for offer_id=%s",
+                    price_type,
+                    offer_id,
+                )
+            continue
+
         raw_value = _to_float(price.get("value"))
         tax_included_raw = price.get("taxIncluded")
         tax_included = tax_included_raw if isinstance(tax_included_raw, bool) else None
         tax_rate = _to_float(price.get("taxRate"))
         windows = _extract_time_windows(price)
 
+        if price_type == "free":
+            for window in windows:
+                row = target_row(window, None)
+                row["is_free"] = True
+            continue
+
+        should_warn_unknown = True
+        if (
+            unknown_vat_countries is not None
+            and raw_value is not None
+            and tax_included is False
+            and tax_rate is None
+            and resolved_country not in COUNTRY_VAT_RATES
+        ):
+            should_warn_unknown = resolved_country not in unknown_vat_countries
+            unknown_vat_countries.add(resolved_country)
+
+        gross, effective_tax_rate, assumed = _to_gross_price(
+            raw_value,
+            tax_included,
+            tax_rate,
+            offer_id,
+            country_code=resolved_country,
+            warn_unknown_country=should_warn_unknown,
+        )
+        if assumed and assumed_vat_countries is not None:
+            assumed_vat_countries[resolved_country] += 1
+
         for window in windows:
             if price_type == "pricePerKWh":
                 row = target_row(window, "price_kwh_raw")
                 row["price_kwh_raw"] = raw_value
-                row["price_kwh"] = _to_gross_price(
-                    raw_value, tax_included, tax_rate, offer_id
+                row["price_kwh"] = gross
+                _apply_tax_meta(
+                    row, tax_included, effective_tax_rate, assumed, offer_id
                 )
-                _apply_tax_meta(row, tax_included, tax_rate, offer_id)
             elif price_type == "pricePerMinute":
                 row = target_row(window, "price_minute_raw")
                 row["price_minute_raw"] = raw_value
-                row["price_minute"] = _to_gross_price(
-                    raw_value, tax_included, tax_rate, offer_id
-                )
+                row["price_minute"] = gross
                 tba = _as_dict(price.get("timeBasedApplicability"))
                 row["from_minute"] = _to_int(tba.get("fromMinute"))
                 row["to_minute"] = _to_int(tba.get("toMinute"))
-                _apply_tax_meta(row, tax_included, tax_rate, offer_id)
+                _apply_tax_meta(
+                    row, tax_included, effective_tax_rate, assumed, offer_id
+                )
             elif price_type in ("basePrice", "flatRate"):
                 row = target_row(window, "price_session_raw")
                 row["price_session_raw"] = raw_value
-                row["price_session"] = _to_gross_price(
-                    raw_value, tax_included, tax_rate, offer_id
-                )
-                _apply_tax_meta(row, tax_included, tax_rate, offer_id)
-            elif price_type == "free":
-                row = target_row(window, None)
-                row["is_free"] = True
-            else:
-                logger.warning(
-                    "Ignoring unsupported priceType=%r for offer_id=%s",
-                    price_type,
-                    offer_id,
+                row["price_session"] = gross
+                _apply_tax_meta(
+                    row, tax_included, effective_tax_rate, assumed, offer_id
                 )
 
     for row in ordered_rows:
@@ -758,7 +877,9 @@ def _empty_tariffs_df() -> pd.DataFrame:
         "tax_rate",
     ):
         df[col] = df[col].astype("float64")
+    df["tax_rate_assumed"] = df["tax_rate_assumed"].astype("bool")
     df["is_free"] = df["is_free"].astype("bool")
+    df.attrs["skipped_price_types"] = {}
     return df
 
 
@@ -770,7 +891,10 @@ def parse_static(
     Profile versions (``modelBaseVersionG``, ``profileVersionG``) are logged
     without validation so provider variants (e.g. Tesla ``3.6``/``01-00-00G``)
     are accepted. Only ``adHoc`` tariffs are emitted; net prices are converted
-    to gross while preserving raw values and tax metadata.
+    to gross while preserving raw values and tax metadata (assuming the
+    station/site country VAT rate, defaulting to Germany 19 %, when
+    ``taxIncluded`` is ``False`` without ``taxRate``). Unsupported price types
+    are skipped and counted in ``tariffs_df.attrs["skipped_price_types"]``.
 
     :param payload: parsed static DATEX II JSON dictionary
     :param offer_id: offer identifier attached to every output row
@@ -781,6 +905,9 @@ def parse_static(
 
     point_rows: list[dict[str, Any]] = []
     tariff_rows: list[dict[str, Any]] = []
+    skipped_price_types: Counter[str] = Counter()
+    assumed_vat_countries: Counter[str] = Counter()
+    unknown_vat_countries: set[str] = set()
 
     payload_objs = _iter_payload_objects(payload)
     if not payload_objs:
@@ -806,6 +933,7 @@ def parse_static(
                 site_idg = _non_empty_str(site_dict.get("idG"))
                 site_coords = _extract_coords(site_dict)
                 site_postcode = _extract_postcode(site_dict)
+                site_country = _extract_country_code(site_dict)
                 site_operator_id = _extract_operator_id(site_dict)
                 site_updated = _non_empty_str(site_dict.get("lastUpdated"))
 
@@ -818,6 +946,11 @@ def parse_static(
                     if lat is None or lon is None:
                         lat, lon = site_coords
                     postcode = _extract_postcode(station_dict) or site_postcode
+                    country_code = (
+                        _extract_country_code(station_dict)
+                        or site_country
+                        or DEFAULT_COUNTRY_CODE
+                    )
                     station_updated = (
                         _non_empty_str(station_dict.get("lastUpdated")) or site_updated
                     )
@@ -874,8 +1007,32 @@ def parse_static(
                                     offer_id=offer_id,
                                     refill_point_idg=refill_point_idg,
                                     position_counter=position_counter,
+                                    country_code=country_code,
+                                    skipped_price_types=skipped_price_types,
+                                    assumed_vat_countries=assumed_vat_countries,
+                                    unknown_vat_countries=unknown_vat_countries,
                                 )
                             )
+
+    if assumed_vat_countries:
+        summary = ", ".join(
+            f"{code}={count}" for code, count in sorted(assumed_vat_countries.items())
+        )
+        logger.info(
+            "Assumed fallback VAT rate for net prices without taxRate "
+            "for offer_id=%s: %s",
+            offer_id,
+            summary,
+        )
+    if skipped_price_types:
+        summary = ", ".join(
+            f"{ptype}={count}" for ptype, count in sorted(skipped_price_types.items())
+        )
+        logger.warning(
+            "Skipped unsupported priceType values for offer_id=%s: %s",
+            offer_id,
+            summary,
+        )
 
     if point_rows:
         points_df = pd.DataFrame(point_rows, columns=POINT_COLUMNS)
@@ -903,8 +1060,10 @@ def parse_static(
             "tax_rate",
         ):
             tariffs_df[col] = pd.to_numeric(tariffs_df[col], errors="coerce")
+        tariffs_df["tax_rate_assumed"] = tariffs_df["tax_rate_assumed"].astype("bool")
         tariffs_df["is_free"] = tariffs_df["is_free"].astype("bool")
     else:
         tariffs_df = _empty_tariffs_df()
 
+    tariffs_df.attrs["skipped_price_types"] = dict(sorted(skipped_price_types.items()))
     return points_df, tariffs_df

@@ -667,3 +667,121 @@ def test_snapshot_without_message_container_builds_events_and_handles_missing_po
         POINT_3: True,
         POINT_4: False,
     }
+
+
+def test_tax_rate_assumed_propagates_and_handles_legacy_carry_in():
+    """Assumed VAT flag flows from static/dynamic tariffs into events and carry-out."""
+    sites, rates = parse_static(
+        load_payload(FIXTURES / "stat_eclearing_like.json"), "stat-ec"
+    )
+    snapshot = {
+        "messageContainer": {
+            "exchangeInformation": {
+                "exchangeContext": {"codedExchangeProtocol": {"value": "snapshotPull"}}
+            },
+            "payload": [
+                {
+                    "aegiEnergyInfrastructureStatusPublication": {
+                        "publicationTime": "2026-12-04T07:00:00+01:00",
+                        "energyInfrastructureSiteStatus": [
+                            {
+                                "energyInfrastructureStationStatus": [
+                                    {
+                                        "refillPointStatus": [
+                                            {
+                                                "aegiElectricChargingPointStatus": {
+                                                    "reference": {
+                                                        "idG": (
+                                                            "e3000000-0000-4000-8000-"
+                                                            "000000000001"
+                                                        )
+                                                    },
+                                                    "lastUpdated": (
+                                                        "2026-12-04T07:00:00+01:00"
+                                                    ),
+                                                    "status": {"value": "available"},
+                                                }
+                                            },
+                                            {
+                                                "aegiElectricChargingPointStatus": {
+                                                    "reference": {
+                                                        "idG": (
+                                                            "e3000000-0000-4000-8000-"
+                                                            "000000000002"
+                                                        )
+                                                    },
+                                                    "lastUpdated": (
+                                                        "2026-12-04T07:00:00+01:00"
+                                                    ),
+                                                    "status": {"value": "available"},
+                                                }
+                                            },
+                                        ]
+                                    }
+                                ]
+                            }
+                        ],
+                    }
+                }
+            ],
+        }
+    }
+    pkg = parse_dynamic(snapshot, "dyn-ec", pd.Timestamp("2026-12-04T06:00:01Z"))
+    events, carry = build_events([pkg], sites, rates, None)
+    assert events["tax_rate_assumed"].tolist() == [True, True]
+    assert carry["tax_rate_assumed"].tolist() == [True, True]
+    assert events["price_kwh"].tolist() == [pytest.approx(0.595), pytest.approx(0.476)]
+
+    # Dynamic override with explicit taxRate on point 2 clears tax_rate_assumed,
+    # while a partial update on point 1 (leaving minute/session assumed) keeps True.
+    delta = copy.deepcopy(snapshot)
+    delta["messageContainer"]["exchangeInformation"]["exchangeContext"][
+        "codedExchangeProtocol"
+    ]["value"] = "deltaPull"
+    delta_pub = delta["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]
+    delta_pub["publicationTime"] = "2026-12-04T08:00:00+01:00"
+    pts = delta_pub["energyInfrastructureSiteStatus"][0][
+        "energyInfrastructureStationStatus"
+    ][0]["refillPointStatus"]
+    pts[0]["aegiElectricChargingPointStatus"]["energyRateUpdate"] = [
+        {
+            "energyRateReference": {"idG": "e4000000-0000-4000-8000-000000000001"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [
+                {
+                    "priceType": {"value": "pricePerKWh"},
+                    "value": 0.60,
+                    "taxIncluded": True,
+                }
+            ],
+        }
+    ]
+    pts[1]["aegiElectricChargingPointStatus"]["energyRateUpdate"] = [
+        {
+            "energyRateReference": {"idG": "e4000000-0000-4000-8000-000000000002"},
+            "applicableCurrency": ["EUR"],
+            "energyPrice": [
+                {
+                    "priceType": {"value": "pricePerKWh"},
+                    "value": 0.45,
+                    "taxIncluded": False,
+                    "taxRate": 19,
+                }
+            ],
+        }
+    ]
+    pkg2 = parse_dynamic(delta, "dyn-ec", pd.Timestamp("2026-12-04T07:00:01Z"))
+    events2, carry2 = build_events([pkg2], sites, rates, carry)
+    by_pt = carry2.set_index("refill_point_idg")
+    assert bool(by_pt.loc["e3000000-0000-4000-8000-000000000001", "tax_rate_assumed"])
+    assert not bool(
+        by_pt.loc["e3000000-0000-4000-8000-000000000002", "tax_rate_assumed"]
+    )
+    assert len(events2) == 2
+
+    # Pre-#134 carry-in without tax_rate_assumed loads cleanly as False.
+    legacy_carry = carry.drop(columns=["tax_rate_assumed"])
+    _, carry_from_legacy = build_events([], sites, rates, legacy_carry)
+    assert carry_from_legacy["tax_rate_assumed"].tolist() == [False, False]

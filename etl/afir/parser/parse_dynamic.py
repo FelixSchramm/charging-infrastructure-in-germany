@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
@@ -17,6 +18,8 @@ from typing import Any
 import pandas as pd
 
 from etl.afir.parser.parse_static import (
+    _MISSING_PRICE_TYPE,
+    DEFAULT_COUNTRY_CODE,
     _as_dict,
     _as_list,
     _enum_value,
@@ -42,6 +45,7 @@ STATUS_COLUMNS = [
     "price_minute",
     "price_session",
     "currency",
+    "tax_rate_assumed",
 ]
 
 _EXCHANGE_PROTOCOL_MAP: dict[str, str] = {
@@ -52,6 +56,15 @@ _EXCHANGE_PROTOCOL_MAP: dict[str, str] = {
 }
 
 _logged_without_container: set[str] = set()
+_logged_assumed_vat: set[str] = set()
+_logged_skipped_price_types: set[tuple[str, str]] = set()
+
+
+def _reset_log_caches() -> None:
+    """Clear per-run one-time log caches for dynamic parsing."""
+    _logged_without_container.clear()
+    _logged_assumed_vat.clear()
+    _logged_skipped_price_types.clear()
 
 
 def _parse_utc_timestamp(
@@ -194,13 +207,24 @@ def _extract_update_currency(update: dict[str, Any]) -> str | None:
     return _extract_currency({"applicableCurrency": fallback, "idG": update.get("idG")})
 
 
-def _parse_rate_update(update: dict[str, Any], offer_id: str) -> dict[str, Any]:
+def _parse_rate_update(
+    update: dict[str, Any],
+    offer_id: str,
+    *,
+    skipped_price_types: Counter[str] | None = None,
+) -> dict[str, Any]:
     """Extract rate reference and gross prices from one ``energyRateUpdate``.
+
+    Dynamic status publications do not carry station addresses, so net prices
+    without ``taxRate`` fall back to :data:`DEFAULT_COUNTRY_CODE` (``"DE"``,
+    19 %) and set ``tax_rate_assumed = True``.
 
     :param update: ``energyRateUpdate`` dict
     :param offer_id: offer identifier for warning logs
+    :param skipped_price_types: optional counter incremented for each skipped
+        unsupported ``priceType``
     :return: dict with ``energy_rate_idg``, ``price_kwh``, ``price_minute``,
-        ``price_session``, and ``currency``
+        ``price_session``, ``currency``, and ``tax_rate_assumed``
     """
     rate_ref = _as_dict(update.get("energyRateReference"))
     energy_rate_idg = _non_empty_str(rate_ref.get("idG")) or _non_empty_str(
@@ -211,6 +235,7 @@ def _parse_rate_update(update: dict[str, Any], offer_id: str) -> dict[str, Any]:
     price_kwh: float | None = None
     price_minute: float | None = None
     price_session: float | None = None
+    tax_rate_assumed = False
     is_free = False
 
     for price in _as_list(update.get("energyPrice")):
@@ -223,19 +248,54 @@ def _parse_rate_update(update: dict[str, Any], offer_id: str) -> dict[str, Any]:
         tax_rate = _to_float(price.get("taxRate"))
 
         if price_type == "pricePerKWh":
-            price_kwh = _to_gross_price(raw_value, tax_included, tax_rate, offer_id)
+            price_kwh, _, assumed = _to_gross_price(
+                raw_value,
+                tax_included,
+                tax_rate,
+                offer_id,
+                country_code=DEFAULT_COUNTRY_CODE,
+            )
+            tax_rate_assumed = tax_rate_assumed or assumed
         elif price_type == "pricePerMinute":
-            price_minute = _to_gross_price(raw_value, tax_included, tax_rate, offer_id)
+            price_minute, _, assumed = _to_gross_price(
+                raw_value,
+                tax_included,
+                tax_rate,
+                offer_id,
+                country_code=DEFAULT_COUNTRY_CODE,
+            )
+            tax_rate_assumed = tax_rate_assumed or assumed
         elif price_type in ("basePrice", "flatRate"):
-            price_session = _to_gross_price(raw_value, tax_included, tax_rate, offer_id)
+            price_session, _, assumed = _to_gross_price(
+                raw_value,
+                tax_included,
+                tax_rate,
+                offer_id,
+                country_code=DEFAULT_COUNTRY_CODE,
+            )
+            tax_rate_assumed = tax_rate_assumed or assumed
         elif price_type == "free":
             is_free = True
         else:
-            logger.warning(
-                "Ignoring unsupported priceType=%r for offer_id=%s",
-                price_type,
-                offer_id,
-            )
+            key = price_type if price_type is not None else _MISSING_PRICE_TYPE
+            if skipped_price_types is not None:
+                skipped_price_types[key] += 1
+            if (offer_id, key) not in _logged_skipped_price_types:
+                _logged_skipped_price_types.add((offer_id, key))
+                logger.warning(
+                    "Ignoring unsupported priceType=%r for offer_id=%s",
+                    price_type,
+                    offer_id,
+                )
+
+    if tax_rate_assumed and offer_id not in _logged_assumed_vat:
+        _logged_assumed_vat.add(offer_id)
+        logger.info(
+            "Assumed default %s VAT rate for net dynamic price(s) without taxRate "
+            "for offer_id=%s",
+            DEFAULT_COUNTRY_CODE,
+            offer_id,
+        )
 
     if is_free:
         if price_kwh is None:
@@ -251,6 +311,7 @@ def _parse_rate_update(update: dict[str, Any], offer_id: str) -> dict[str, Any]:
         "price_minute": price_minute,
         "price_session": price_session,
         "currency": currency,
+        "tax_rate_assumed": tax_rate_assumed,
     }
 
 
@@ -263,6 +324,7 @@ def _empty_status_df() -> pd.DataFrame:
     df["observed_at"] = pd.to_datetime(df["observed_at"], utc=True)
     for col in ("price_kwh", "price_minute", "price_session"):
         df[col] = df[col].astype("float64")
+    df["tax_rate_assumed"] = df["tax_rate_assumed"].astype("bool")
     return df
 
 
@@ -287,7 +349,8 @@ def parse_dynamic(
         ``exchange_kind`` (``"snapshot"``, ``"delta"``, or ``"unknown"``),
         ``without_message_container`` (``bool``), ``publication_time`` (UTC
         :class:`pandas.Timestamp` or ``None``), ``fetched_at`` (UTC),
-        ``payload_hash``, and ``table_references`` (IDs)
+        ``payload_hash``, ``table_references`` (IDs), and
+        ``skipped_price_types`` (dict mapping unsupported ``priceType`` to count)
     :raises TypeError: if ``payload`` is not a dict or ``fetched_at`` is not a
         :class:`datetime.datetime`
     :raises ValueError: if ``fetched_at`` is timezone-naive
@@ -315,6 +378,7 @@ def parse_dynamic(
         "fetched_at": fetched_utc,
         "payload_hash": sha256(payload_json.encode()).hexdigest(),
         "table_references": (),
+        "skipped_price_types": {},
     }
     publication_time: pd.Timestamp | None = None
 
@@ -324,6 +388,7 @@ def parse_dynamic(
 
     rows: list[dict[str, Any]] = []
     table_references: set[str] = set()
+    skipped_price_types: Counter[str] = Counter()
 
     for payload_obj in payload_objs:
         logger.info(
@@ -397,7 +462,11 @@ def parse_dynamic(
                     ]
                     if rate_updates:
                         for update in rate_updates:
-                            price_fields = _parse_rate_update(update, offer_id)
+                            price_fields = _parse_rate_update(
+                                update,
+                                offer_id,
+                                skipped_price_types=skipped_price_types,
+                            )
                             rows.append({**base_row, **price_fields})
                     else:
                         rows.append(
@@ -408,6 +477,7 @@ def parse_dynamic(
                                 "price_minute": None,
                                 "price_session": None,
                                 "currency": None,
+                                "tax_rate_assumed": False,
                             }
                         )
 
@@ -416,9 +486,11 @@ def parse_dynamic(
         df["observed_at"] = pd.to_datetime(df["observed_at"], utc=True)
         for col in ("price_kwh", "price_minute", "price_session"):
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+        df["tax_rate_assumed"] = df["tax_rate_assumed"].astype("bool")
     else:
         df = _empty_status_df()
 
     package_info["publication_time"] = publication_time
     package_info["table_references"] = tuple(sorted(table_references))
+    package_info["skipped_price_types"] = dict(sorted(skipped_price_types.items()))
     return df, package_info
