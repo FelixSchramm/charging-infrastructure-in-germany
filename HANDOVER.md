@@ -1,7 +1,7 @@
 ---
-next_role: REVIEWER
-current_issue: 134
-current_pr: 139
+next_role: DONE
+current_issue: null
+current_pr: null
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -63,40 +63,30 @@ Updated after every completed Worker and Reviewer session.
 - All 616 tests, Ruff, and Black passed on
   `67fc2555ad9622ebb25acec1ce0e5f327e56b49f`.
   [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/138#issuecomment-7405301230)
+- Issue **#134** closed after PR **#139** merged into `agents/afir` at
+  `70de938`. `parse_static` and `parse_dynamic` fall back to
+  `COUNTRY_VAT_RATES` (`DEFAULT_COUNTRY_CODE = "DE"` = 19.0 % plus neighboring
+  countries) when `taxIncluded` is `False` without `taxRate` (station -> site
+  -> `DE`, never `publicationCreator.country`; unknown explicit country codes
+  warn once per payload and leave gross `None`), and `tax_rate_assumed` (`bool`)
+  propagates through `TARIFF_COLUMNS`, `STATUS_COLUMNS`, `events.py`, `state`,
+  `prices.py`, and `afir_daily` with pre-#134 carry-in compatibility. Unsupported
+  `priceType` entries are counted per offer and type without per-entry log spam
+  and reported in `afir_quality` (`skipped_price_count`, `skipped_price_types`).
+  Added synthetic fixture `stat_eclearing_like.json`, tests, and updated
+  `04_documents/data-model.md`, `etl/afir/README.md`, and
+  `etl/afir/tests/fixtures/README.md`.
+- All 642 tests, Ruff, and Black passed on
+  `eed9c92901fda590b62d13512903284d47fe13e4`.
+  [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/139#issuecomment-7405857983)
 
 ## In progress
 
-- Issue **#134** implemented on branch `issue-134-net-price-vat-fallback` (HEAD
-  `eed9c92901fda590b62d13512903284d47fe13e4`) and opened as non-draft
-  [PR #139](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/139)
-  against `agents/afir`:
-  - Country VAT fallback (`COUNTRY_VAT_RATES`, `DEFAULT_COUNTRY_CODE = "DE"` =
-    19 %) for net prices (`taxIncluded = false`) without `taxRate` in both
-    `parse_static` (address `countryCode` on station -> site -> `DE`, never
-    `publicationCreator.country`) and `parse_dynamic` (`DE` default). Unknown
-    explicit country codes warn and leave gross price `None`.
-  - Added `tax_rate_assumed` (`bool`) to `TARIFF_COLUMNS`, `STATUS_COLUMNS`,
-    and propagated through `events.py`, `STATE_SCHEMA`, `prices.py`, and
-    `DAILY_SCHEMA` (with backwards-compatible fallback for pre-#134
-    `afir_state` carry-in).
-  - Counted skipped unsupported `priceType` entries per offer and price type in
-    `parse_static` (`tariffs_df.attrs["skipped_price_types"]`) and
-    `parse_dynamic` (`package_info["skipped_price_types"]`), summarized logs to
-    prevent per-entry spam, and reported combined counts in `afir_quality`
-    (`skipped_price_count` and `skipped_price_types`).
-  - Added synthetic fixture `stat_eclearing_like.json`, tests across parsers,
-    events, prices, quality, serving, and `build_day`, and updated
-    `etl/afir/README.md`, `etl/afir/tests/fixtures/README.md`, and
-    `04_documents/data-model.md`.
-  - Verified: `uv run pytest` (642 passed), `uv run ruff check .`, and
-    `uv run black --check etl/afir/` all green.
+- None.
 
 ## Next step
 
-- `REVIEWER`: Review and merge
-  [PR #139](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/139)
-  for issue **#134** into `agents/afir`, close issue **#134**, and update
-  `HANDOVER.md`.
+- None (all relay issues [130, 131, 132, 133, 134] are merged into `agents/afir` and closed).
 
 ## Open questions / decisions taken
 
