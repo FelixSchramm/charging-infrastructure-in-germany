@@ -11,6 +11,7 @@ offers with :func:`log_worst_offers`. A re-run replaces the day's partition.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -56,6 +57,8 @@ QUALITY_SCHEMA = pa.schema(
         pa.field("unknown_pct", pa.float64()),
         pa.field("event_count", pa.int64(), nullable=False),
         pa.field("points_without_price", pa.int32(), nullable=False),
+        pa.field("skipped_price_count", pa.int64(), nullable=False),
+        pa.field("skipped_price_types", pa.string()),
         pa.field("status_without_master", pa.int32(), nullable=False),
         pa.field("points_without_evse_id", pa.int32(), nullable=False),
         pa.field("evse_id_fallback_pct", pa.float64()),
@@ -90,7 +93,8 @@ def stream_facts(
     snapshots: int,
     deltas: int,
     snapshots_without_container: int = 0,
-) -> dict[str, int]:
+    skipped_price_types: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
     """Collect the quality counts that only exist while one offer is streamed.
 
     The events of an offer are dropped after it was processed to keep memory
@@ -105,10 +109,18 @@ def stream_facts(
     :param deltas: number of parsed delta packages of the offer
     :param snapshots_without_container: subset of ``snapshots`` parsed from
         dynamic packages without a ``messageContainer``
+    :param skipped_price_types: optional mapping ``price_type -> count`` of
+        unsupported price entries skipped while parsing dynamic packages
     :return: ``event_count``, ``planned_points``, ``removed_points``,
-        ``snapshot_count``, ``delta_count`` and ``snapshots_without_container``
+        ``snapshot_count``, ``delta_count``, ``snapshots_without_container``
+        and ``skipped_price_types``
     """
     frames = [events] if carry_in is None else [events, carry_in]
+    cleaned_skipped = {
+        str(price_type): int(count)
+        for price_type, count in sorted((skipped_price_types or {}).items())
+        if int(count) > 0
+    }
     return {
         "event_count": len(events),
         "planned_points": _points_with_status(frames, "planned"),
@@ -116,6 +128,7 @@ def stream_facts(
         "snapshot_count": snapshots,
         "delta_count": deltas,
         "snapshots_without_container": snapshots_without_container,
+        "skipped_price_types": cleaned_skipped,
     }
 
 
@@ -220,11 +233,13 @@ def _percent(part: float, whole: float) -> float | None:
 
 def build_quality(
     day: date | str,
-    facts: Mapping[str, Mapping[str, int]],
+    facts: Mapping[str, Mapping[str, Any]],
     daily: pd.DataFrame,
     state: pd.DataFrame,
     sites: pd.DataFrame,
     fetchlog: Iterable[Mapping[str, Any]],
+    *,
+    static_skipped_price_types: Mapping[str, Mapping[str, int]] | None = None,
 ) -> pd.DataFrame:
     """Compute the quality row of each dynamic offer for one Berlin day.
 
@@ -232,6 +247,11 @@ def build_quality(
       minutes of the offer's points spent ``unknown``) and
       ``points_without_price`` (no kWh, minute or session price) come from the
       ``afir_daily`` rows of the offer.
+    - ``skipped_price_count`` and ``skipped_price_types`` (JSON object mapping
+      unsupported ``priceType`` to count, or ``None`` when zero) combine the
+      skipped dynamic ``energyRateUpdate`` price entries from
+      :func:`stream_facts` with the skipped static tariff price entries of the
+      offer's linked static offer(s).
     - ``status_without_master`` counts the points of the offer's end state
       without a master-data row, ``points_without_evse_id`` those with a row
       but no EVSE-ID, ``evse_id_fallback_pct`` the share of resolved EVSE-IDs
@@ -255,6 +275,9 @@ def build_quality(
     :param state: end state of the day (``carry_out`` of all offers)
     :param sites: enriched ``afir_sites`` snapshot of the day
     :param fetchlog: fetch log records of the day (:func:`load_fetchlog`)
+    :param static_skipped_price_types: optional mapping
+        ``static_offer_id -> {price_type: count}`` collected while parsing
+        static master data
     :return: one row per offer with the columns of :data:`QUALITY_SCHEMA`,
         sorted by ``offer_id``
     """
@@ -282,6 +305,29 @@ def build_quality(
         else:
             evse_id_fallback_pct = None
 
+        skipped: Counter[str] = Counter()
+        dyn_skipped = facts[offer_id].get("skipped_price_types")
+        if isinstance(dyn_skipped, Mapping):
+            for price_type, count in dyn_skipped.items():
+                if int(count) > 0:
+                    skipped[str(price_type)] += int(count)
+        if static_skipped_price_types:
+            linked_static = set(master["offer_id"].dropna().astype(str))
+            if offer_id in static_skipped_price_types:
+                linked_static.add(offer_id)
+            for stat_offer_id in sorted(linked_static):
+                stat_counts = static_skipped_price_types.get(stat_offer_id)
+                if isinstance(stat_counts, Mapping):
+                    for price_type, count in stat_counts.items():
+                        if int(count) > 0:
+                            skipped[str(price_type)] += int(count)
+        skipped_price_count = int(sum(skipped.values()))
+        skipped_price_types_json = (
+            json.dumps(dict(sorted(skipped.items())), separators=(",", ":"))
+            if skipped_price_count > 0
+            else None
+        )
+
         offer_feed = feed.get(offer_id, {})
         last_data = offer_feed.get("last_data")
         rows.append(
@@ -294,6 +340,8 @@ def build_quality(
                 "snapshots_without_container": 0,
                 **facts[offer_id],
                 "points_without_price": int((~priced).sum()),
+                "skipped_price_count": skipped_price_count,
+                "skipped_price_types": skipped_price_types_json,
                 "status_without_master": point_ids.nunique() - len(master),
                 "points_without_evse_id": int(master["evse_id"].isna().sum()),
                 "evse_id_fallback_pct": evse_id_fallback_pct,

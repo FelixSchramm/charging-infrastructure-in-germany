@@ -1718,3 +1718,186 @@ def test_build_day_handles_legacy_previous_sites_without_evse_id_source(tmp_path
     assert sites2["evse_id_source"].isna().all()
     q2 = pd.read_parquet(s2.quality_path).iloc[0]
     assert pd.isna(q2["evse_id_fallback_pct"])
+
+
+def test_build_day_eclearing_like_assumed_vat_and_skipped_price_types(tmp_path: Path):
+    """e-clearing tariffs get gross prices, ``tax_rate_assumed``, and skip counts."""
+    stat_sub = _sub("stat-ec", "stat", "300")
+    dyn_sub = _sub("dyn-ec", "dyn", "301")
+
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        (FIXTURES / "stat_eclearing_like.json").read_bytes(),
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    p1_id = "e3000000-0000-4000-8000-000000000001"
+    p2_id = "e3000000-0000-4000-8000-000000000002"
+    snapshot = {
+        "messageContainer": {
+            "exchangeInformation": {
+                "exchangeContext": {"codedExchangeProtocol": {"value": "snapshotPull"}}
+            },
+            "payload": [
+                {
+                    "modelBaseVersionG": "3",
+                    "profileVersionG": "01-00-00",
+                    "aegiEnergyInfrastructureStatusPublication": {
+                        "publicationTime": "2026-11-30T23:30:00+01:00",
+                        "tableReference": [
+                            {"idG": "e0000000-0000-4000-8000-000000000001"}
+                        ],
+                        "energyInfrastructureSiteStatus": [
+                            {
+                                "reference": {
+                                    "idG": "e1000000-0000-4000-8000-000000000001"
+                                },
+                                "energyInfrastructureStationStatus": [
+                                    {
+                                        "reference": {
+                                            "idG": (
+                                                "e2000000-0000-4000-8000-000000000001"
+                                            )
+                                        },
+                                        "refillPointStatus": [
+                                            {
+                                                "aegiElectricChargingPointStatus": {
+                                                    "reference": {
+                                                        "idG": p1_id,
+                                                        "versionG": "1",
+                                                    },
+                                                    "lastUpdated": (
+                                                        "2026-11-30T23:30:00+01:00"
+                                                    ),
+                                                    "status": {"value": "available"},
+                                                }
+                                            },
+                                            {
+                                                "aegiElectricChargingPointStatus": {
+                                                    "reference": {
+                                                        "idG": p2_id,
+                                                        "versionG": "1",
+                                                    },
+                                                    "lastUpdated": (
+                                                        "2026-11-30T23:30:00+01:00"
+                                                    ),
+                                                    "status": {"value": "available"},
+                                                }
+                                            },
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    }
+    delta = copy.deepcopy(snapshot)
+    delta["messageContainer"]["exchangeInformation"]["exchangeContext"][
+        "codedExchangeProtocol"
+    ]["value"] = "deltaPull"
+    delta_pub = delta["messageContainer"]["payload"][0][
+        "aegiEnergyInfrastructureStatusPublication"
+    ]
+    delta_pub["publicationTime"] = "2026-11-30T23:45:00+01:00"
+    delta_pub["energyInfrastructureSiteStatus"][0]["energyInfrastructureStationStatus"][
+        0
+    ]["refillPointStatus"] = [
+        {
+            "aegiElectricChargingPointStatus": {
+                "reference": {"idG": p2_id, "versionG": "1"},
+                "lastUpdated": "2026-11-30T23:30:00+01:00",
+                "status": {"value": "available"},
+                "energyRateUpdate": [
+                    {
+                        "energyRateReference": {
+                            "idG": "e4000000-0000-4000-8000-000000000002"
+                        },
+                        "applicableCurrency": ["EUR"],
+                        "energyPrice": [
+                            {
+                                "priceType": {"value": "pricePerKWh"},
+                                "value": 0.50,
+                                "taxIncluded": False,
+                            },
+                            {
+                                "priceType": {"value": "other"},
+                                "value": 0.10,
+                            },
+                            {
+                                "priceType": {"value": "reservationFee"},
+                                "value": 1.0,
+                            },
+                        ],
+                    }
+                ],
+            }
+        }
+    ]
+
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(snapshot).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 30, 1, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(delta).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 45, 1, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY1, ["dyn-ec"])
+
+    s1 = build_day(DAY1, tmp_path)
+
+    daily = pd.read_parquet(s1.daily_path).set_index("evse_id")
+    assert pq.read_schema(s1.daily_path).equals(DAILY_SCHEMA)
+    assert pq.read_schema(s1.events_path).equals(EVENT_SCHEMA)
+    assert pq.read_schema(s1.state_path).equals(STATE_SCHEMA)
+    assert daily.loc["DE*SYC*E0001*1", "price_kwh_time_weighted"] == pytest.approx(
+        0.595
+    )
+    assert daily.loc["DE*SYC*E0001*1", "price_minute"] == pytest.approx(0.119)
+    assert daily.loc["DE*SYC*E0001*1", "price_session"] == pytest.approx(1.19)
+    assert bool(daily.loc["DE*SYC*E0001*1", "tax_rate_assumed"]) is True
+    # Point 2: 15 min at 0.476, 15 min at 0.595 -> weighted mean 0.5355
+    assert daily.loc["DE*SYC*E0001*2", "price_kwh_min"] == pytest.approx(0.476)
+    assert daily.loc["DE*SYC*E0001*2", "price_kwh_max"] == pytest.approx(0.595)
+    assert daily.loc["DE*SYC*E0001*2", "price_kwh_time_weighted"] == pytest.approx(
+        0.5355
+    )
+    assert bool(daily.loc["DE*SYC*E0001*2", "tax_rate_assumed"]) is True
+
+    quality = pd.read_parquet(s1.quality_path)
+    assert pq.read_schema(s1.quality_path).equals(QUALITY_SCHEMA)
+    qrow = quality.iloc[0]
+    assert qrow["offer_id"] == "dyn-ec"
+    assert qrow["points_without_price"] == 0
+    # Static (other=2, parkingFee=1) + dynamic (other=1, reservationFee=1) = 5
+    assert qrow["skipped_price_count"] == 5
+    assert json.loads(qrow["skipped_price_types"]) == {
+        "other": 3,
+        "parkingFee": 1,
+        "reservationFee": 1,
+    }
+
+
+def test_build_day_handles_legacy_state_without_tax_rate_assumed(tmp_path: Path):
+    """Pre-#134 ``afir_state`` carry-in without ``tax_rate_assumed`` loads cleanly."""
+    _seed_two_day_fixtures(tmp_path)
+    s1 = build_day(DAY1, tmp_path)
+
+    legacy_state = pd.read_parquet(s1.state_path).drop(columns=["tax_rate_assumed"])
+    legacy_state.to_parquet(s1.state_path, index=False)
+
+    s2 = build_day(DAY2, tmp_path)
+    daily2 = pd.read_parquet(s2.daily_path)
+    state2 = pd.read_parquet(s2.state_path)
+    assert pq.read_schema(s2.daily_path).equals(DAILY_SCHEMA)
+    assert pq.read_schema(s2.state_path).equals(STATE_SCHEMA)
+    assert not daily2["tax_rate_assumed"].any()
+    assert not state2["tax_rate_assumed"].any()
