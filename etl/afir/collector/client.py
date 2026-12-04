@@ -13,7 +13,6 @@ import requests
 
 from etl.afir.collector.config import CollectorConfig, Subscription
 
-REQUEST_TIMEOUT_SECONDS = 20
 # Without any pointer the API returns the newest package. A date far in the past
 # makes it return the oldest buffered package, i.e. the snapshot.
 FIRST_FETCH_MODIFIED_SINCE = "Thu, 01 Jan 1970 00:00:00 GMT"
@@ -140,8 +139,8 @@ def fetch_one(
     :param sub: subscription to read
     :param cursor: pointer from the last stored package, ``None`` for the first
         fetch (returns the oldest buffered package, the snapshot)
-    :param config: collector settings; ``base_url``, ``cert_file`` and
-        ``key_file`` are used
+    :param config: collector settings; ``base_url``, ``cert_file``,
+        ``key_file`` and ``request_timeout_seconds`` are used
     :return: result of this single request
     """
     try:
@@ -150,11 +149,12 @@ def fetch_one(
             params={"subscriptionID": sub.subscription_id},
             headers=_request_headers(cursor),
             cert=(str(config.cert_file), str(config.key_file)),
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            timeout=config.request_timeout_seconds,
         )
     except requests.Timeout:
         return FetchResult(
-            "error", message=f"request timed out after {REQUEST_TIMEOUT_SECONDS} s"
+            "error",
+            message=f"request timed out after {config.request_timeout_seconds:g} s",
         )
     except requests.RequestException as exc:
         # str(exc) contains the URL and with it the subscription id.

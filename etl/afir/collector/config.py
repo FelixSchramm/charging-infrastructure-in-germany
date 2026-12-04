@@ -24,6 +24,9 @@ DEFAULT_BASE_URL = (
 DEFAULT_POLL_SECONDS = 30
 DEFAULT_MAX_PACKAGES_PER_DRAIN = 500
 DEFAULT_CURSOR_MAX_AGE_MIN = 60
+# 2-4 % of Mobilithek requests take 20-33 s; with 20 s about half of all
+# dynamic drains ended in a timeout. 60 s leaves headroom above that (#143).
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_MIN_FREE_GB = 10.0
 # Lower than the collector default so retention can still free space (see below).
 DEFAULT_DAILY_MIN_FREE_GB = 5.0
@@ -74,6 +77,8 @@ class CollectorConfig:
     :param min_free_gb: minimum free disk space in GiB required before writing
         raw data; below this threshold raw writes pause and cursors stay
         unchanged (#83)
+    :param request_timeout_seconds: timeout in seconds of one Mobilithek
+        request (connect and read)
     """
 
     data_dir: Path
@@ -85,6 +90,7 @@ class CollectorConfig:
     max_packages_per_drain: int
     cursor_max_age_min: int
     min_free_gb: float = DEFAULT_MIN_FREE_GB
+    request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
 
 
 def _env_text(env: Mapping[str, str], name: str, default: str) -> str:
@@ -205,6 +211,9 @@ def load_config(
             env, "AFIR_CURSOR_MAX_AGE_MIN", DEFAULT_CURSOR_MAX_AGE_MIN
         ),
         min_free_gb=resolve_min_free_gb(env),
+        request_timeout_seconds=_env_positive_float(
+            env, "AFIR_REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT_SECONDS
+        ),
     )
 
 

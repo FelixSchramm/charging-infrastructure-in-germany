@@ -219,8 +219,10 @@ Dort diese Variablen setzen bzw. prüfen:
     `echo` oben einsetzen)
 - Für den Collector gelten `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
   (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
-  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`) und `AFIR_MIN_FREE_GB` (Standard
-  `10`, für die microSD `20`). Der Tagesdienst hat mit `AFIR_DAILY_MIN_FREE_GB`
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`), `AFIR_MIN_FREE_GB` (Standard
+  `10`, für die microSD `20`) und `AFIR_REQUEST_TIMEOUT_SECONDS` (Standard
+  `60`, Timeout je Mobilithek-Request; ein ungültiger Wert beendet den
+  Collector beim Start mit einer Fehlermeldung, die den Variablennamen nennt). Der Tagesdienst hat mit `AFIR_DAILY_MIN_FREE_GB`
   (Standard `5`) eine eigene, niedrigere Grenze (siehe Abschnitt 6).
 - Der Tagesdienst verwendet `AFIR_RAW_RETENTION_DAYS` (Standard `14`, für die microSD
   `7`) und `AFIR_EVENTS_RETENTION_DAYS` (Standard leer). [Aufbewahrung](#aufbewahrung)
