@@ -22,7 +22,10 @@ DEFAULT_BASE_URL = (
     "https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3"
 )
 DEFAULT_POLL_SECONDS = 30
-DEFAULT_MAX_PACKAGES_PER_DRAIN = 500
+# With a 60 s timeout, continuously delivering offers no longer end their drain
+# early; 500 stretched one cycle to 79 min on hal. 40 keeps a cycle around
+# 10 min so every offer is polled well within AFIR_CURSOR_MAX_AGE_MIN.
+DEFAULT_MAX_PACKAGES_PER_DRAIN = 40
 DEFAULT_CURSOR_MAX_AGE_MIN = 60
 # 2-4 % of Mobilithek requests take 20-33 s; with 20 s about half of all
 # dynamic drains ended in a timeout. 60 s leaves headroom above that (#143).

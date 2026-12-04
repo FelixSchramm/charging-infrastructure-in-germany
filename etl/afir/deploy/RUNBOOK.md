@@ -376,6 +376,83 @@ ordentlich und sichert Zeiger und Abrufprotokoll):
 docker compose --env-file ~/docker/afir/secrets/.env stop afir-collector
 ```
 
+### Abruf abstimmen: Timeout und Paketlimit
+
+Zwei Werte bestimmen, wie lange ein Durchgang dauert (#143):
+
+- `AFIR_REQUEST_TIMEOUT_SECONDS` (Standard 60): wie lange ein einzelner
+  Request höchstens dauern darf. 2–4 % der Mobilithek-Antworten brauchen
+  20–33 s. Mit 20 s endete jeder zweite dynamische Drain mit einem Timeout.
+- `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard 40): wie viele Pakete ein Abo je
+  Durchgang höchstens holt. Viele Betreiber liefern laufend neue Pakete, ihr
+  Drain endet praktisch nie mit 304. Erst das Paketlimit beendet ihn.
+
+Beides hängt zusammen. Früher hat der kurze Timeout die langen Drains
+zufällig abgebrochen. Mit 60 s liefen die Dauer-Lieferanten bis 500 Pakete
+durch, und ein Durchgang dauerte 79 Minuten. Jedes Abo kam nur noch etwa
+einmal pro Stunde dran, 14 Zeiger wurden wegen `AFIR_CURSOR_MAX_AGE_MIN`
+(60 min) zurückgesetzt. Das Limit 40 beendet die langen Drains planbar, ein
+Durchgang dauert dann etwa 10 Minuten. `limit` im Abrufprotokoll ist kein
+Fehler: der Zeiger ist nach jedem Paket gespeichert, der nächste Durchgang
+holt ab dort weiter.
+
+Messung auf `hal` am 04.12.2026 (45 dynamische Pull-Abos, 4 Worker,
+Abrufprotokoll und Rohdaten):
+
+| | 20 s / 500 | 60 s / 500 | 60 s / 40 |
+|---|---|---|---|
+| Zeitraum (UTC) | 09:00–11:02 | 11:35–13:00 | 13:01–14:02 |
+| Durchgänge | 18 | 2 | 5 |
+| Durchgangsdauer Median / Max | 5 / 12 min | 79 min | 10 / 12 min |
+| Dynamische Drains mit Timeout | 50 % | 0 % | 0 % |
+| … mit 304 / 204 | 46 % / 4 % | 75 % / 4 % | 64 % / 4 % |
+| … mit `limit` | 0 % | 22 % | 31 % |
+| Zeiger-Resets | 0 | 14 | 22 im ersten Durchgang nach dem Neustart, danach 0 |
+| Dynamische Pakete pro Minute | 56 | 69 | 66 |
+| Rückstand Tesla (`Last-Modified` → Abruf, zuletzt) | 160 min | 223 min | 329 min |
+| Rückstand Monta (zuletzt) | 13 min | 77 min | 69 min |
+
+Ergebnis: 60 s und 40 Pakete sind die Standardwerte. Der Durchgang ist kurz
+und gleichmäßig, es gibt keine Timeouts und im laufenden Betrieb keine
+Zeiger-Resets. Der Durchsatz bleibt aber bei etwa 65–70 Paketen pro Minute,
+weil 4 Worker mit im Mittel etwa 3,5 s je Request nicht mehr schaffen. Das
+Paketlimit verteilt den Durchsatz nur gerechter. Tesla liefert mehr, als der
+Pull-Abruf holen kann, und fällt weiter zurück. Monta ist knapp. Für solche
+Betreiber ist Push (#96) der Weg; mehr Worker wären ein eigener Test
+(Risiko: 404 wegen Zugriffslimit).
+
+Werte ändern: in der privaten `.env` setzen und nur den Collector neu
+erstellen. `restart` liest die `.env` nicht neu ein, deshalb `up -d`:
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d --no-deps afir-collector
+```
+
+Die erste Logzeile `AFIR collector started (...)` zeigt
+`max_packages_per_drain` und `request_timeout_seconds`. Ein kleineres Limit
+verkürzt den Durchgang kaum: die übrigen Abos brauchen zusammen schon einige
+Minuten. Ein größeres Limit verlängert ihn ungefähr linear. Es muss deutlich
+unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
+
+### Stand auf `hal` (04.12.2026)
+
+- Deploy vom Branch `agents/afir`, Checkout `~/docker/afir/repo`.
+- Übergangsbetrieb auf der microSD (Datenverzeichnis `~/docker/afir/data`,
+  [siehe oben](#übergangsbetrieb-auf-der-microsd)):
+  `AFIR_RAW_RETENTION_DAYS=7`, `AFIR_MIN_FREE_GB=20`,
+  `AFIR_DAILY_MIN_FREE_GB=5`.
+- `AFIR_REQUEST_TIMEOUT_SECONDS=60`, `AFIR_MAX_PACKAGES_PER_DRAIN=40`.
+- DNS: Der Host fragt Pi-hole. Fällt Pi-hole aus, lösen Container im
+  Bridge-Netz keine Namen mehr auf. Ein host-eigenes
+  `compose.override.yml` außerhalb des Repos (per `COMPOSE_FILE` in der
+  privaten `.env` eingebunden) setzt für die AFIR-Dienste den Router als
+  DNS-Server. Das Image wird bei Bedarf mit `docker build --network host`
+  gebaut.
+- Noch offen: R2-Schreibzugang (`AFIR_R2_*`, Upload wird bis dahin
+  übersprungen) und der Push-Empfänger (#96).
+- Datenmenge am 04.12.2026 um 14 Uhr UTC: 144 MB im Datenverzeichnis nach
+  etwa fünf Stunden Betrieb.
+
 ---
 
 ## 4. Push-Empfänger (`afir-receiver`)
