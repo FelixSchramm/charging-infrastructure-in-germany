@@ -10,6 +10,7 @@ import pytest
 from etl.afir.collector.config import (
     DEFAULT_BASE_URL,
     DEFAULT_DATA_DIR,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     ConfigError,
     Subscription,
     load_config,
@@ -264,6 +265,7 @@ def test_config_defaults() -> None:
     assert config.max_packages_per_drain == 500
     assert config.cursor_max_age_min == 60
     assert config.min_free_gb == 10.0
+    assert config.request_timeout_seconds == DEFAULT_REQUEST_TIMEOUT_SECONDS
 
 
 def test_config_from_environment() -> None:
@@ -282,6 +284,7 @@ def test_config_from_environment() -> None:
             "AFIR_MAX_PACKAGES_PER_DRAIN": "7",
             "AFIR_CURSOR_MAX_AGE_MIN": "15",
             "AFIR_MIN_FREE_GB": "2.5",
+            "AFIR_REQUEST_TIMEOUT_SECONDS": "45.5",
         }
     )
 
@@ -294,6 +297,7 @@ def test_config_from_environment() -> None:
     assert config.max_packages_per_drain == 7
     assert config.cursor_max_age_min == 15
     assert config.min_free_gb == 2.5
+    assert config.request_timeout_seconds == 45.5
 
 
 def test_config_blank_values_use_defaults() -> None:
@@ -307,6 +311,7 @@ def test_config_blank_values_use_defaults() -> None:
             "AFIR_BASE_URL": "",
             "AFIR_POLL_SECONDS": " ",
             "AFIR_MIN_FREE_GB": " ",
+            "AFIR_REQUEST_TIMEOUT_SECONDS": " ",
         }
     )
 
@@ -314,6 +319,7 @@ def test_config_blank_values_use_defaults() -> None:
     assert config.base_url == DEFAULT_BASE_URL
     assert config.poll_seconds == 30
     assert config.min_free_gb == 10.0
+    assert config.request_timeout_seconds == DEFAULT_REQUEST_TIMEOUT_SECONDS
 
 
 def test_config_cli_data_dir_wins(tmp_path: Path) -> None:
@@ -352,6 +358,17 @@ def test_config_invalid_min_free_gb(value: str) -> None:
     """
     with pytest.raises(ConfigError, match="AFIR_MIN_FREE_GB"):
         load_config({"AFIR_MIN_FREE_GB": value})
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-3", "nan", "inf", "-inf"])
+def test_config_invalid_request_timeout(value: str) -> None:
+    """Verify invalid ``AFIR_REQUEST_TIMEOUT_SECONDS`` values raise ``ConfigError``.
+
+    :param value: invalid timeout value
+    :return: None
+    """
+    with pytest.raises(ConfigError, match="AFIR_REQUEST_TIMEOUT_SECONDS"):
+        load_config({"AFIR_REQUEST_TIMEOUT_SECONDS": value})
 
 
 @pytest.mark.parametrize(

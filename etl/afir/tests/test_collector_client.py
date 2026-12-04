@@ -10,7 +10,6 @@ from requests.structures import CaseInsensitiveDict
 
 from etl.afir.collector.client import (
     FIRST_FETCH_MODIFIED_SINCE,
-    REQUEST_TIMEOUT_SECONDS,
     Cursor,
     fetch_one,
 )
@@ -91,7 +90,7 @@ def test_data_with_last_modified_and_etag() -> None:
             "If-Modified-Since": FIRST_FETCH_MODIFIED_SINCE,
         },
         cert=("/secrets/test.crt.pem", "/secrets/test.key.pem"),
-        timeout=REQUEST_TIMEOUT_SECONDS,
+        timeout=CONFIG.request_timeout_seconds,
     )
 
 
@@ -177,6 +176,18 @@ def test_timeout_is_error_without_response() -> None:
     assert result.http_status is None
     assert "timed out" in result.message
     assert SUBSCRIPTION_ID not in result.message
+
+
+def test_timeout_comes_from_config() -> None:
+    config = load_config(env={"AFIR_REQUEST_TIMEOUT_SECONDS": "90"})
+    with mock.patch(
+        "etl.afir.collector.client.requests.get",
+        side_effect=requests.ReadTimeout("read timed out"),
+    ) as get:
+        result = fetch_one(SUB, None, config)
+
+    assert get.call_args.kwargs["timeout"] == 90.0
+    assert result.message == "request timed out after 90 s"
 
 
 def test_network_error_message_hides_subscription_id() -> None:
