@@ -98,7 +98,8 @@ services:
         target: /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101
         read_only: true
         bind:
-          create_host_path: false
+          # Let the daily runner start and warn if the checkout lacks VG250.
+          create_host_path: true
     # The day build holds pandas frames and DuckDB; start with 1 GB, check in #92.
     deploy:
       resources:

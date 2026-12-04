@@ -371,7 +371,8 @@ def test_main_checks_district_shapefile_and_runs_loop(
     """Only a failed shapefile check warns, and the runner still enters the loop."""
     shapefile = tmp_path / "VG250_KRS.shp"
     if shapefile_type == "file":
-        shapefile.write_bytes(b"shapefile fixture")
+        for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+            shapefile.with_suffix(suffix).write_bytes(b"shapefile fixture")
     elif shapefile_type == "directory":
         shapefile.mkdir()
     monkeypatch.setattr(daily_runner.bnetza_update, "SHAPEFILE", shapefile)

@@ -152,9 +152,24 @@ Der Tagesdienst löscht bereits aufbereitete Rohdaten, die älter als sieben
 Tage sind. Unter 20 GiB freiem Speicher pausiert der Collector das Schreiben
 von Rohdaten.
 
-Beim SSD-Umzug die AFIR-Dienste anhalten und das Datenverzeichnis nach
-`/srv/afir` verschieben. Vor dem Neustart in der `.env`
+Beim SSD-Umzug im Deploy-Verzeichnis die Namen der laufenden AFIR-Dienste
+notieren und die Dienste anhalten.
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env ps --status running --services
+docker compose --env-file ~/docker/afir/secrets/.env stop
+```
+
+Das Datenverzeichnis nach `/srv/afir` verschieben. In der privaten `.env`
 `AFIR_HOST_DATA_DIR=/srv/afir` und `AFIR_RAW_RETENTION_DAYS=14` setzen.
+Die zuvor aktiven Dienste mit `up -d` und den notierten Dienstnamen starten.
+Compose erstellt die Container mit dem SSD-Mount und der neuen Aufbewahrung
+neu. Das Beispiel startet Collector und Tagesdienst.
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-daily
+```
+
 Die folgenden Pfadbeispiele verwenden `/srv/afir`. Auf der microSD dafür
 `~/docker/afir/data` einsetzen.
 
@@ -270,22 +285,34 @@ docker compose --env-file ~/docker/afir/secrets/.env build
 ### Kreis-Shapefile für den Tagesdienst
 
 Compose bindet das VG250-Verzeichnis aus dem Checkout schreibgeschützt in
-`afir-daily` ein. Die Kreiszuordnung liest `VG250_KRS.shp` samt `.shx`, `.dbf`,
-`.prj` und `.cpg` aus diesem Verzeichnis.
+`afir-daily` ein. Fehlt es im Checkout, legt Compose ein leeres Verzeichnis
+an, damit der Tagesdienst starten und die fehlende Datei melden kann. Die
+Kreiszuordnung liest `VG250_KRS.shp` samt `.shx`, `.dbf`, `.prj` und `.cpg`
+aus diesem Verzeichnis.
 
-Vor der Inbetriebnahme die Lesbarkeit im Container prüfen. `test -r` liefert
-für eine lesbare Datei den Exit-Code 0.
+Vor der Inbetriebnahme die Lesbarkeit aller Komponenten im Container prüfen.
 
 ```bash
-docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
-  test -r /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily sh -ec '
+  cd /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101
+  for suffix in shp shx dbf prj cpg; do
+    file="VG250_KRS.$suffix"
+    if ! test -f "$file" || ! test -r "$file"; then
+      printf "%s fehlt oder ist nicht lesbar\n" "$file" >&2
+      exit 1
+    fi
+  done
+'
 ```
 
-Fehlt die Datei oder ist sie nicht lesbar, protokolliert der Tagesdienst beim
-Start `Cannot read district shapefile` als `WARNING` und läuft weiter. Bei
-fehlender Datei bleiben `ags`, `kreis` und `bundesland` leer. Eine leere
-`afir_kreis_day.parquet` verhindert den Upload der Serving-Dateien. Bei der
-Warnung das Verzeichnis im Checkout und die Dateirechte prüfen.
+Bei der ersten fehlenden oder unlesbaren Komponente protokolliert der
+Tagesdienst beim Start `Cannot read district shapefile` als `WARNING` mit
+dem betroffenen Pfad und läuft weiter. Fehlt `VG250_KRS.shp`, bleiben `ags`,
+`kreis` und `bundesland` leer. Eine leere `afir_kreis_day.parquet` verhindert
+den Upload der Serving-Dateien. Eine fehlende `.shx` löst bei der
+Kreiszuordnung einen Lesefehler aus. Der Tagesdienst bricht das Nachholen
+ab und protokolliert `Build of YYYY-MM-DD failed`. Bei der Startwarnung
+die VG250-Dateien im Checkout und ihre Leserechte prüfen.
 
 ### Erster Test mit genau einem Durchgang (`--once`)
 

@@ -230,16 +230,19 @@ def main(
 
     logger.info("AFIR daily runner started (data_dir=%s)", data_dir)
     shapefile = bnetza_update.SHAPEFILE
-    try:
-        with shapefile.open("rb") as source:
-            source.read(1)
-    except OSError as exc:
-        logger.warning(
-            "Cannot read district shapefile %s: %s. "
-            "District aggregates may be incomplete. Check the VG250 bind mount.",
-            shapefile,
-            exc,
-        )
+    for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+        component = shapefile.with_suffix(suffix)
+        try:
+            with component.open("rb") as source:
+                source.read(1)
+        except OSError as exc:
+            logger.warning(
+                "Cannot read district shapefile %s: %s. "
+                "Check the VG250 bind mount and file permissions.",
+                component,
+                exc,
+            )
+            break
 
     stop_event = threading.Event()
     previous_handlers = _install_signal_handlers(stop_event)

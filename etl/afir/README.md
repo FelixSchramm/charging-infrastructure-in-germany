@@ -514,7 +514,7 @@ uv run python -m etl.afir.build_day --date 2026-12-01 [--until 2026-12-07] [--da
 - **Termin und Sommerzeit:** Der nächste Termin ist das nächste `03:30` in `Europe/Berlin`; die Wartezeit wird in UTC berechnet und beträgt am Tag der Umstellung 23 bzw. 25 Stunden. `03:30` liegt nie in der Umstellungsstunde. Wacht der Dienst kurz vor dem Termin auf, läuft der Durchgang einfach früher; er ist wiederholbar, weil `build_day` Tage ersetzt statt anzuhängen.
 - **Beenden:** Ein Beenden-Signal wirkt zwischen zwei Durchgängen sofort. Mitten im Durchgang ist ein Abbruch (`SIGKILL` nach `stop_grace_period`) unkritisch, weil `build_day` seine Ausgaben atomar schreibt und `state/last_built_day` zuletzt.
 - **Konfiguration:** Der Dienst liest `AFIR_DATA_DIR`, `AFIR_CURSOR_MAX_AGE_MIN` (für `build_day`), `AFIR_RAW_RETENTION_DAYS` (#83) und `AFIR_R2_*` (#94). Er braucht weder Zertifikat noch Abo-Liste. Ein ungültiges `AFIR_RAW_RETENTION_DAYS` bricht schon beim Start ab, nicht erst beim ersten nächtlichen Durchgang.
-- Der Dienst prüft beim Start, ob `VG250_KRS.shp` am selben Pfad wie in `sites.py` lesbar ist. Bei einem Lesefehler schreibt er `Cannot read district shapefile` als `WARNING` und startet den Tageslauf.
+- Der Dienst prüft beim Start die Lesbarkeit von `VG250_KRS.shp` und den Begleitdateien `.shx`, `.dbf`, `.prj` und `.cpg` am Pfad aus `sites.py`. Bei einem Lesefehler schreibt er `Cannot read district shapefile` als `WARNING` mit dem betroffenen Pfad und startet den Tageslauf.
 - **BNetzA-Verknüpfung:** `sites.py` (#86) liest das BNetzA-Register mit den `R2_*`-Variablen (nicht `AFIR_R2_*`). Setzt der Compose-Dienst sie nicht, bleiben die BNetzA-Spalten in `afir_sites` leer (siehe „Kreiszuordnung“).
 
 ## Container und Deploy (`deploy/`)
