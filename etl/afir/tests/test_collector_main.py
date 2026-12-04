@@ -806,12 +806,15 @@ def test_main_once_with_empty_subscriptions_writes_fetchlog_and_summary(
     start = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
     subs_file = _write_subscriptions(tmp_path / "subscriptions.json", [])
     monkeypatch.setenv("AFIR_SUBSCRIPTIONS_FILE", str(subs_file))
+    monkeypatch.setenv("AFIR_MAX_PACKAGES_PER_DRAIN", "40")
+    monkeypatch.setenv("AFIR_REQUEST_TIMEOUT_SECONDS", "60")
 
     with caplog.at_level(logging.INFO, logger="etl.afir.collector.main"):
         exit_code = main(["--once", "--data-dir", str(tmp_path)], now=FakeClock(start))
 
     assert exit_code == 0
     assert f"once=True, data_dir={tmp_path}" in caplog.text
+    assert "max_packages_per_drain=40, request_timeout_seconds=60)" in caplog.text
     assert "Cycle finished: polled=0" in caplog.text
     runs = _read_single_fetchlog(tmp_path, start)
     assert len(runs) == 1

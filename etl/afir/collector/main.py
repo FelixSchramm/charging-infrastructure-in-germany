@@ -578,12 +578,14 @@ def main(
     push_count = len(subscriptions) - pull_count
     logger.info(
         "AFIR collector started (once=%s, data_dir=%s, pull=%d, push_skipped=%d, "
-        "poll_seconds=%d)",
+        "poll_seconds=%d, max_packages_per_drain=%d, request_timeout_seconds=%g)",
         args.once,
         config.data_dir,
         pull_count,
         push_count,
         config.poll_seconds,
+        config.max_packages_per_drain,
+        config.request_timeout_seconds,
     )
 
     stop_event = threading.Event()

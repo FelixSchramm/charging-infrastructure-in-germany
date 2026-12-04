@@ -262,7 +262,7 @@ def test_config_defaults() -> None:
     assert config.key_file == Path("/secrets/client.key.pem")
     assert config.base_url == DEFAULT_BASE_URL
     assert config.poll_seconds == 30
-    assert config.max_packages_per_drain == 500
+    assert config.max_packages_per_drain == 40
     assert config.cursor_max_age_min == 60
     assert config.min_free_gb == 10.0
     assert config.request_timeout_seconds == DEFAULT_REQUEST_TIMEOUT_SECONDS

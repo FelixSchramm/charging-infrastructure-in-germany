@@ -27,7 +27,7 @@ Der Einstiegspunkt des Pull-Collectors ist `python -m etl.afir.collector.main`. 
 - `--once`: führt genau einen Durchgang aus und beendet den Prozess (für Tests und den ersten Live-Test).
 - `--data-dir <Pfad>`: überschreibt das Zielverzeichnis für Rohdaten, Zustand und Protokolle (Fallback: Umgebungsvariable `AFIR_DATA_DIR`, Standard `/data`).
 
-Beim Start lädt `main()` die Konfiguration (`load_config`) und die Abo-Liste (`load_subscriptions`). Eine ungültige Umgebungsvariable oder eine fehlende bzw. fehlerhafte Abo-Liste beendet den Start mit Exit-Code `2`.
+Beim Start lädt `main()` die Konfiguration (`load_config`) und die Abo-Liste (`load_subscriptions`) und schreibt eine Logzeile `AFIR collector started (...)` mit Abo-Zahlen, `poll_seconds`, `max_packages_per_drain` und `request_timeout_seconds`. Eine ungültige Umgebungsvariable oder eine fehlende bzw. fehlerhafte Abo-Liste beendet den Start mit Exit-Code `2`.
 
 Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusammen:
 
@@ -53,7 +53,7 @@ Die Abrufschleife (`run_loop` / `drain_subscription`) setzt die Bausteine zusamm
 | `AFIR_CERT_FILE` / `AFIR_KEY_FILE` | `/secrets/client.crt.pem` / `/secrets/client.key.pem` | Maschinenzertifikat und Schlüssel für mTLS |
 | `AFIR_BASE_URL` | `https://mobilithek.info:8443/mobilithek/api/v1.0/subscription/datexv3` | Endpunkt ohne Query-String |
 | `AFIR_POLL_SECONDS` | `30` | Pause zwischen zwei Pull-Durchgängen (ganze Zahl ≥ 1) |
-| `AFIR_MAX_PACKAGES_PER_DRAIN` | `500` | Paketlimit je Abo und Durchgang (ganze Zahl ≥ 1) |
+| `AFIR_MAX_PACKAGES_PER_DRAIN` | `40` | Paketlimit je Abo und Durchgang (ganze Zahl ≥ 1); hält einen Durchgang bei etwa 10 min ([Abstimmung](deploy/RUNBOOK.md#abruf-abstimmen-timeout-und-paketlimit)) |
 | `AFIR_CURSOR_MAX_AGE_MIN` | `60` | ein gespeicherter Zeiger, dessen letzte Bestätigung länger her ist, wird zurückgesetzt (ganze Zahl ≥ 1, Minuten; [Zeiger](#zeiger-je-abo-collectorstatepy)) |
 | `AFIR_MIN_FREE_GB` | `10` | Mindest-Freispeicher in GiB (`1024³` Bytes) für Rohdatenschreibvorgänge |
 | `AFIR_REQUEST_TIMEOUT_SECONDS` | `60` | Timeout eines einzelnen Mobilithek-Requests in Sekunden (Zahl > 0, [Client](#abruf-eines-pakets-collectorclientpy)) |
@@ -75,7 +75,7 @@ Jeder Fehler (Datei nicht lesbar, kein gültiges JSON, kein Array, fehlendes ode
 
 `fetch_one(sub, cursor, config)` führt genau **einen** Request für ein Abo aus. Die Mobilithek liefert pro Request ein Paket aus ihrem Puffer; die Schleife, die alle neuen Pakete abholt, folgt in #72. `config` ist die `CollectorConfig` aus `config.py` (`base_url`, `cert_file`, `key_file`), die Abo-ID kommt aus `Subscription.subscription_id`.
 
-Der Request ist `GET <AFIR_BASE_URL>?subscriptionID=<id>` mit Client-Zertifikat (mTLS, PEM) und `AFIR_REQUEST_TIMEOUT_SECONDS` Timeout (Standard 60 s). Mit den ursprünglichen 20 s endete im ersten Betrieb gut die Hälfte der dynamischen Drains mit einem Timeout, weil 2–4 % der Requests 20–33 s brauchen (#143). Der Standardendpunkt ist `.../v1.0/subscription/datexv3` (am 30.11.2026 getestet). Mit `.../api/V1.0/subscription?subscriptionID=` antwortet die Mobilithek mit der HTML-Startseite und Status 200, deshalb wird bei Status 200 auch der `Content-Type` geprüft.
+Der Request ist `GET <AFIR_BASE_URL>?subscriptionID=<id>` mit Client-Zertifikat (mTLS, PEM) und `AFIR_REQUEST_TIMEOUT_SECONDS` Timeout (Standard 60 s). Mit den ursprünglichen 20 s endete im ersten Betrieb gut die Hälfte der dynamischen Drains mit einem Timeout, weil 2–4 % der Requests 20–33 s brauchen (#143). Seit dem längeren Timeout begrenzt erst `AFIR_MAX_PACKAGES_PER_DRAIN` die Drains der Dauer-Lieferanten; mit 500 dauerte ein Durchgang 79 min, deshalb ist der Standard 40. Der Standardendpunkt ist `.../v1.0/subscription/datexv3` (am 30.11.2026 getestet). Mit `.../api/V1.0/subscription?subscriptionID=` antwortet die Mobilithek mit der HTML-Startseite und Status 200, deshalb wird bei Status 200 auch der `Content-Type` geprüft.
 
 | Header | Wert |
 |---|---|
@@ -178,7 +178,7 @@ Datum und Stunde sind der Beginn des Durchgangs (`run_at`) in **UTC**. Die Datei
 | `bytes` | Summe der gespeicherten Paketgrößen (`len(result.body)`, unkomprimiert) |
 | `error` | kurze Ursache bei `unavailable`/`error` (`FetchResult.message`, enthält nie die URL), sonst `null` |
 
-`limit` heißt: `AFIR_MAX_PACKAGES_PER_DRAIN` wurde erreicht, bevor die API mit 304 antwortete. Im Puffer der Mobilithek liegen noch Pakete (Rückstand), der nächste Durchgang holt weiter. Zeiträume ohne Protokollzeile (Pi aus, Collector gestoppt) gelten in der Aufbereitung automatisch als Ausfall. Ein Durchgang ohne Abos schreibt trotzdem eine Zeile mit leerer `results`-Liste: der Collector lief, es gab nur nichts abzufragen.
+`limit` heißt: `AFIR_MAX_PACKAGES_PER_DRAIN` wurde erreicht, bevor die API mit 304 antwortete. Im Puffer der Mobilithek liegen noch Pakete (Rückstand), der nächste Durchgang holt ab dem gespeicherten Zeiger weiter; `limit` ist kein Fehler. Mit dem Standardlimit 40 enden auf `hal` etwa 30 % der dynamischen Drains so, weil viele Betreiber laufend liefern ([Messung](deploy/RUNBOOK.md#abruf-abstimmen-timeout-und-paketlimit)). Zeiträume ohne Protokollzeile (Pi aus, Collector gestoppt) gelten in der Aufbereitung automatisch als Ausfall. Ein Durchgang ohne Abos schreibt trotzdem eine Zeile mit leerer `results`-Liste: der Collector lief, es gab nur nichts abzufragen.
 
 | Funktion | Zweck |
 |---|---|
