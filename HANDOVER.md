@@ -1,7 +1,7 @@
 ---
-next_role: REVIEWER
-current_issue: 131
-current_pr: 136
+next_role: WORKER
+current_issue: 132
+current_pr: null
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -24,27 +24,29 @@ Updated after every completed Worker and Reviewer session.
   both storage configurations with a missing VG250 source directory.
   Container startup on hal is a manual deploy check.
   [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/135#issuecomment-7404135969)
+- Issue **#131** closed after PR **#136** merged into `agents/afir` at
+  `866dba3`. `daily_runner` reuses the collector's `AFIR_MIN_FREE_GB` guard
+  before each `build_day` and still runs upload and retention when builds are
+  deferred. `AFIR_EVENTS_RETENTION_DAYS` enables opt-in cleanup of expired
+  Berlin event days that already have a `daily.parquet` across both `date=*`
+  and `year=*/month=*/events_*.parquet` layouts; Compose, `.env.example`,
+  README, and runbook are updated.
+- All 587 tests, Ruff, Black, and `docker compose config` checks passed on
+  `f55e9b3ceb8a90d379e4cae4a44b7740d8983ef7`.
+  [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/136#issuecomment-7404555410)
 
 ## In progress
 
-- Issue **#131** is ready for review at `f55e9b3`. The daily service checks
-  `AFIR_MIN_FREE_GB` before each build and runs upload and retention even when
-  it defers a build. `AFIR_EVENTS_RETENTION_DAYS` enables cleanup for expired
-  event days with a matching daily Parquet file.
-  [PR #136](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/136)
-- All 587 tests passed. Ruff, Black for the changed Python files, and Compose
-  configuration checks passed with the default and microSD settings.
+- None.
 
 ## Next step
 
-- Review PR **#136** against the requirements for issue **#131**.
-  [Issue #131](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/131)
+- Implement issue **#132**: `fix(afir): Dynamische Pakete ohne messageContainer als Snapshot verarbeiten (GP JOULE)`.
+  [Issue #132](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/132)
 
 ## Open questions / decisions taken
 
-- Event cleanup handles the `date=*` directories specified in #131 and the
-  daily event Parquet files under `year=*/month=*/` that `build_day` writes.
-  Both layouts use the Berlin date of the published `afir_daily` partition.
+- None.
 
 ## Known pitfalls
 
