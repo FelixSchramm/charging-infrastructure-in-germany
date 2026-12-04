@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 132
-current_pr: null
+current_pr: 137
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -37,16 +37,19 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- None.
+- Issue **#132** implemented on branch `issue-132-no-message-container` (commit `e042577`), PR **#137** open against `agents/afir`:
+  `parse_dynamic` treats dynamic status publications without `messageContainer` as `exchange_kind="snapshot"` (`package_info["without_message_container"] = True`) with a one-time `INFO` log per offer and run while keeping packages with `messageContainer` and unknown/missing protocol as `unknown`. `QUALITY_SCHEMA` adds non-nullable `int32` column `snapshots_without_container` (tracked alongside `snapshot_count` in `build_day` / `stream_facts`). Added synthetic fixture `dyn_gpjoule_like.json`, tests (593 passed, Ruff and Black clean), and updated `etl/afir/README.md` and `etl/afir/tests/fixtures/README.md`.
+  [PR #137](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/137)
 
 ## Next step
 
-- Implement issue **#132**: `fix(afir): Dynamische Pakete ohne messageContainer als Snapshot verarbeiten (GP JOULE)`.
-  [Issue #132](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/132)
+- Review and merge PR **#137** for issue **#132** into `agents/afir`, then close issue **#132**.
+  [PR #137](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/137) · [Issue #132](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/132)
 
 ## Open questions / decisions taken
 
-- None.
+- Added `snapshots_without_container` (`int32`, non-nullable, subset of `snapshot_count`) to `QUALITY_SCHEMA` rather than altering the existing `snapshot_count`/`delta_count` integer fields; `stream_facts` and `build_quality` default it to `0` for backward compatibility.
+- Cleared `parse_dynamic._logged_without_container` at the start of `build_day` so long-running `daily_runner` processes log once per offer and day run (not once per package, and not silenced permanently across days).
 
 ## Known pitfalls
 
