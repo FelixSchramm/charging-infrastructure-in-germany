@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 131
-current_pr: null
+current_pr: 136
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -27,16 +27,24 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- Issue **#131** is queued for the next worker session.
+- Issue **#131** is ready for review at `f55e9b3`. The daily service checks
+  `AFIR_MIN_FREE_GB` before each build and runs upload and retention even when
+  it defers a build. `AFIR_EVENTS_RETENTION_DAYS` enables cleanup for expired
+  event days with a matching daily Parquet file.
+  [PR #136](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/136)
+- All 587 tests passed. Ruff, Black for the changed Python files, and Compose
+  configuration checks passed with the default and microSD settings.
 
 ## Next step
 
-- Create the issue **#131** branch from `agents/afir` and implement its
-  requirements. [Issue #131](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/131)
+- Review PR **#136** against the requirements for issue **#131**.
+  [Issue #131](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/131)
 
 ## Open questions / decisions taken
 
-- <Record any environment constraints or conservative assumptions taken during autonomous sessions.>
+- Event cleanup handles the `date=*` directories specified in #131 and the
+  daily event Parquet files under `year=*/month=*/` that `build_day` writes.
+  Both layouts use the Berlin date of the published `afir_daily` partition.
 
 ## Known pitfalls
 
