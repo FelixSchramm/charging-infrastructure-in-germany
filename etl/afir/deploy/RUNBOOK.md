@@ -8,8 +8,9 @@ Git-Repositories:
 
 - `~/docker/afir/secrets/` — Maschinenzertifikat, Schlüssel, private `.env` und
   persönliche Abo-Liste (`subscriptions.json`)
-- `/srv/afir/` — Datenverzeichnis für Rohpakete (`raw/`), Zeiger und Endstände
-  (`state/`) sowie die täglichen Auswertungen (`curated/`, `serving/`)
+- `~/docker/afir/data/` auf der microSD und später `/srv/afir/` auf der SSD —
+  Datenverzeichnis für Rohpakete (`raw/`), Zeiger und Endstände (`state/`)
+  sowie die täglichen Auswertungen (`curated/`, `serving/`)
 
 ---
 
@@ -109,7 +110,9 @@ Commits sauber ohne automatischen Merge):
 git pull --ff-only
 ```
 
-### Datenverzeichnis anlegen
+### Datenverzeichnis auf der SSD anlegen
+
+Für die erste Inbetriebnahme auf der microSD gilt der folgende Abschnitt.
 
 Das Datenverzeichnis `/srv/afir` anlegen (`sudo mkdir -p` erstellt den Ordner
 mit Administratorrechten, ohne Fehler falls er schon existiert):
@@ -125,6 +128,50 @@ darf):
 ```bash
 sudo chown "$USER:$USER" /srv/afir
 ```
+
+### Übergangsbetrieb auf der microSD
+
+Bis zum Einbau der NVMe-SSD (#62) liegen die Daten für etwa vier Wochen in
+`~/docker/afir/data` (#91). Das Verzeichnis als eigener Benutzer anlegen und
+den absoluten Pfad ausgeben.
+
+```bash
+mkdir -p ~/docker/afir/data
+echo "$HOME/docker/afir/data"
+```
+
+Den ausgegebenen Pfad in der privaten `.env` als `AFIR_HOST_DATA_DIR`
+eintragen und die Werte aus `.env.example` übernehmen.
+
+```dotenv
+AFIR_RAW_RETENTION_DAYS=7
+AFIR_MIN_FREE_GB=20
+```
+
+Der Tagesdienst löscht bereits aufbereitete Rohdaten, die älter als sieben
+Tage sind. Unter 20 GiB freiem Speicher pausiert der Collector das Schreiben
+von Rohdaten.
+
+Beim SSD-Umzug im Deploy-Verzeichnis die Namen der laufenden AFIR-Dienste
+notieren und die Dienste anhalten.
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env ps --status running --services
+docker compose --env-file ~/docker/afir/secrets/.env stop
+```
+
+Das Datenverzeichnis nach `/srv/afir` verschieben. In der privaten `.env`
+`AFIR_HOST_DATA_DIR=/srv/afir` und `AFIR_RAW_RETENTION_DAYS=14` setzen.
+Die zuvor aktiven Dienste mit `up -d` und den notierten Dienstnamen starten.
+Compose erstellt die Container mit dem SSD-Mount und der neuen Aufbewahrung
+neu. Das Beispiel startet Collector und Tagesdienst.
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env up -d afir-collector afir-daily
+```
+
+Die folgenden Pfadbeispiele verwenden `/srv/afir`. Auf der microSD dafür
+`~/docker/afir/data` einsetzen.
 
 ### Private `.env`-Datei aus `.env.example` anlegen
 
@@ -143,13 +190,8 @@ kopieren (`cp -n` kopiert nur, wenn die Zieldatei noch nicht vorhanden ist, und
 cp -n .env.example ~/docker/afir/secrets/.env
 ```
 
-Falls `~/docker/afir/secrets/.env` bereits existiert (z. B. mit dem
-Zertifikatspasswort), die Variablen aus `.env.example` unten anhängen
-(`cat ... >>` hängt den Inhalt an, ohne bestehende Zeilen zu löschen):
-
-```bash
-cat .env.example >> ~/docker/afir/secrets/.env
-```
+Falls `~/docker/afir/secrets/.env` bereits existiert, die fehlenden Variablen
+aus `.env.example` im Editor ergänzen und vorhandene Zugangsdaten beibehalten.
 
 Den genauen absoluten Pfad zum Secrets-Ordner ausgeben lassen (Docker Compose
 löst `~` in `.env`-Dateien nicht auf; diesen Pfad gleich für
@@ -168,16 +210,17 @@ nano ~/docker/afir/secrets/.env
 
 Dort diese Variablen setzen bzw. prüfen:
 
-- **Host-Pfade (Pflicht, absolut ohne `~`):**
-  - `AFIR_HOST_DATA_DIR=/srv/afir`
+- **Host-Pfade (Pflicht, absolut ohne `~`)**
+  - `AFIR_HOST_DATA_DIR` auf den absoluten Pfad zu `~/docker/afir/data` für
+    die microSD oder `/srv/afir` für die SSD setzen.
   - `AFIR_HOST_SECRETS_DIR=/home/<benutzer>/docker/afir/secrets` (Ausgabe von
     `echo` oben einsetzen)
-- **Mobilithek-Variablen (Collector):** `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
+- Für den Collector gelten `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
   (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
   `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`), `AFIR_MIN_FREE_GB` (Standard `10`,
-  siehe Abschnitt 6) — die Vorgaben aus `.env.example` können unverändert
-  bleiben.
-- **Tagesdienst:** `AFIR_RAW_RETENTION_DAYS` (Standard `14`; Abschnitt 5).
+  siehe Abschnitt 6). Für die microSD setzt `.env.example` den Wert `20`.
+- Der Tagesdienst verwendet `AFIR_RAW_RETENTION_DAYS` (Standard `14`, für die microSD
+  `7`, siehe Abschnitt 5).
 - **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
   genutzt wird; siehe Abschnitt 4).
 - **Cloudflare R2 (für den Tagesdienst #88/#94):** `AFIR_R2_ENDPOINT`,
@@ -239,26 +282,37 @@ Das Container-Image bauen (`docker compose build` erstellt das lokale Image
 docker compose --env-file ~/docker/afir/secrets/.env build
 ```
 
-### Bekannte Lücke: Kreis-Shapefile fehlt im Image
+### Kreis-Shapefile für den Tagesdienst
 
-Das Image kopiert nur `etl/` (`Dockerfile`, `Dockerfile.dockerignore`). Die
-Kreiszuordnung (`sites.py`, `add_ags`) liest aber
-`/app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp`.
-Fehlt die Datei, überspringt `add_ags` die Zuordnung nur mit einer
-`print`-Warnung (`Shapefile nicht gefunden`): `ags`, `kreis` und `bundesland`
-bleiben leer, `afir_kreis_day.parquet` hat dann keine Zeilen und
-`publish_serving` bricht den Upload beider Dateien mit „leer“ ab. Vor #91
-prüfen, ob die Datei im Image liegt (`ls` gibt den Pfad aus oder meldet, dass
-er fehlt):
+Compose bindet das VG250-Verzeichnis aus dem Checkout schreibgeschützt in
+`afir-daily` ein. Fehlt es im Checkout, legt Compose ein leeres Verzeichnis
+an, damit der Tagesdienst starten und die fehlende Datei melden kann. Die
+Kreiszuordnung liest `VG250_KRS.shp` samt `.shx`, `.dbf`, `.prj` und `.cpg`
+aus diesem Verzeichnis.
+
+Vor der Inbetriebnahme die Lesbarkeit aller Komponenten im Container prüfen.
 
 ```bash
-docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily \
-  ls /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101/VG250_KRS.shp
+docker compose --env-file ~/docker/afir/secrets/.env run --rm afir-daily sh -ec '
+  cd /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101
+  for suffix in shp shx dbf prj cpg; do
+    file="VG250_KRS.$suffix"
+    if ! test -f "$file" || ! test -r "$file"; then
+      printf "%s fehlt oder ist nicht lesbar\n" "$file" >&2
+      exit 1
+    fi
+  done
+'
 ```
 
-Fehlt sie, muss das Image `VG250_KRS.shp` samt `.shx`, `.dbf`, `.prj` und
-`.cpg` (zusammen 8 MB) enthalten (`COPY` im `Dockerfile` und Freigabe in `Dockerfile.dockerignore`)
-oder Compose muss das Verzeichnis einbinden. Das ist noch nicht umgesetzt.
+Bei der ersten fehlenden oder unlesbaren Komponente protokolliert der
+Tagesdienst beim Start `Cannot read district shapefile` als `WARNING` mit
+dem betroffenen Pfad und läuft weiter. Fehlt `VG250_KRS.shp`, bleiben `ags`,
+`kreis` und `bundesland` leer. Eine leere `afir_kreis_day.parquet` verhindert
+den Upload der Serving-Dateien. Eine fehlende `.shx` löst bei der
+Kreiszuordnung einen Lesefehler aus. Der Tagesdienst bricht das Nachholen
+ab und protokolliert `Build of YYYY-MM-DD failed`. Bei der Startwarnung
+die VG250-Dateien im Checkout und ihre Leserechte prüfen.
 
 ### Erster Test mit genau einem Durchgang (`--once`)
 
@@ -444,14 +498,12 @@ docker compose --env-file ~/docker/afir/secrets/.env logs -f afir-daily
 ```
 
 Nach einem Lauf steht am Ende `Daily run finished: built N day(s) [...]`. Der
-Dienst braucht kein Zertifikat; er liest nur das Datenverzeichnis und die
-`AFIR_R2_*`-Variablen. Beim ersten Start ohne `state/last_built_day` wird nur
-der gestrige Tag aufbereitet. Ältere Tage **vorher** von Hand nachrechnen (siehe
-unten, `build_day --date ... --until ...`), und zwar bevor `afir-daily` zum
-ersten Mal läuft: Danach steht die Marke auf gestern, und die Aufbewahrung im
-selben Durchgang löscht nie aufbereitete Rohdaten, die älter als
-`AFIR_RAW_RETENTION_DAYS` sind. Das betrifft nur Rohdaten, die beim ersten Start
-älter als 14 Tage sind; beim Testbetrieb mit frischen Daten tritt es nicht auf.
+Dienst liest das Datenverzeichnis, das Kreis-Shapefile und die
+`AFIR_R2_*`-Variablen. Beim ersten Start ohne `state/last_built_day` bereitet
+er den gestrigen Tag auf. Ältere Tage **vorher** von Hand nachrechnen (siehe
+unten, `build_day --date ... --until ...`). Sobald die Marke auf gestern steht,
+kann die Aufbewahrung im selben Durchgang auch unaufbereitete Rohdaten löschen,
+die älter als `AFIR_RAW_RETENTION_DAYS` sind.
 
 ### Fehler und Wiederholung
 
@@ -476,6 +528,9 @@ selben Durchgang löscht nie aufbereitete Rohdaten, die älter als
   `2026-12-01`) und die Datei korrigieren.
 
 ### Qualitätsbericht ansehen
+
+Die Startwarnung zur Kreiszuordnung steht im Dienst-Log.
+[Kreis-Shapefile für den Tagesdienst](#kreis-shapefile-für-den-tagesdienst)
 
 Nach jedem aufbereiteten Tag schreibt der Dienst eine Zeile je dynamischem
 Angebot nach `curated/afir_quality/` (bleibt auf `hal`, geht nicht nach R2).

@@ -11,11 +11,14 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import geopandas as gpd
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from shapely.geometry import box
 
 from etl.afir import build_day as build_day_mod
+from etl.afir import daily_runner
 from etl.afir.build_day import EVENT_SCHEMA, build_day, build_range, main
 from etl.afir.collector.client import FetchResult
 from etl.afir.collector.config import Subscription
@@ -1308,6 +1311,58 @@ def test_build_day_continues_with_ags_when_r2_unavailable(
     assert sites["bnetza_ladepunkt_id"].isna().all()
     assert sites["match_method"].isna().all()
     assert sites["match_distance_m"].isna().all()
+
+
+@pytest.mark.parametrize("missing_index", [False, True], ids=["complete", "no-shx"])
+def test_daily_runner_checks_shapefile_index_before_district_enrichment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    missing_index: bool,
+) -> None:
+    """A missing index warns at startup and blocks the real district join."""
+    shapefile = tmp_path / "VG250_KRS.shp"
+    gpd.GeoDataFrame(
+        {"AGS": ["11000"], "GEN": ["Synthetic district"]},
+        geometry=[box(13.3, 52.4, 13.5, 52.6)],
+        crs="EPSG:4326",
+    ).to_file(shapefile, encoding="UTF-8")
+    index = shapefile.with_suffix(".shx")
+    if missing_index:
+        index.unlink()
+    monkeypatch.setattr(daily_runner.bnetza_update, "SHAPEFILE", shapefile)
+    monkeypatch.delenv("AFIR_R2_BUCKET", raising=False)
+    monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
+    _write_raw_bytes(
+        tmp_path,
+        _sub(STAT_OFFER, "stat"),
+        (FIXTURES / "stat_small.json").read_bytes(),
+        datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(
+        daily_runner,
+        "run_loop",
+        lambda data_dir, now, **_kwargs: daily_runner.run_once(data_dir, now()),
+    )
+
+    now = datetime.combine(DAY2, daily_runner.RUN_TIME, tzinfo=daily_runner.BERLIN_TZ)
+    with caplog.at_level(logging.WARNING):
+        assert daily_runner.main(["--data-dir", str(tmp_path)], now=lambda: now) == 0
+
+    warnings = [
+        message
+        for name, level, message in caplog.record_tuples
+        if name == daily_runner.__name__ and level == logging.WARNING
+    ]
+    if missing_index:
+        assert any(f"Cannot read district shapefile {index}" in msg for msg in warnings)
+        assert f"Build of {DAY1} failed" in caplog.text
+        assert read_last_built_day(tmp_path) is None
+    else:
+        assert not warnings
+        assert read_last_built_day(tmp_path) == DAY1
+        sites = pd.read_parquet(tmp_path / "curated" / "afir_sites")
+        assert set(sites["ags"].dropna()) == {"11000"}
 
 
 def test_build_day_writes_serving_files_and_protects_last_built_day(

@@ -361,10 +361,22 @@ def test_main_rejects_invalid_retention_days(
     assert "AFIR_RAW_RETENTION_DAYS" in caplog.text
 
 
-def test_main_runs_the_loop_with_the_resolved_data_dir(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("shapefile_type", ["file", "missing", "directory"])
+def test_main_checks_district_shapefile_and_runs_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    shapefile_type: str,
 ) -> None:
-    """``main`` passes ``AFIR_DATA_DIR`` to the loop and exits with 0."""
+    """Only a failed shapefile check warns, and the runner still enters the loop."""
+    shapefile = tmp_path / "VG250_KRS.shp"
+    if shapefile_type == "file":
+        for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+            shapefile.with_suffix(suffix).write_bytes(b"shapefile fixture")
+    elif shapefile_type == "directory":
+        shapefile.mkdir()
+    monkeypatch.setattr(daily_runner.bnetza_update, "SHAPEFILE", shapefile)
+
     seen: list[Path] = []
     monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
     monkeypatch.setenv("AFIR_DATA_DIR", str(tmp_path))
@@ -372,6 +384,13 @@ def test_main_runs_the_loop_with_the_resolved_data_dir(
         daily_runner, "run_loop", lambda data_dir, **_kwargs: seen.append(data_dir)
     )
 
-    assert main([]) == 0
+    with caplog.at_level(logging.WARNING):
+        assert main([]) == 0
 
     assert seen == [tmp_path]
+    warning = f"Cannot read district shapefile {shapefile}"
+    warned = any(
+        level == logging.WARNING and warning in message
+        for _, level, message in caplog.record_tuples
+    )
+    assert warned == (shapefile_type != "file")
