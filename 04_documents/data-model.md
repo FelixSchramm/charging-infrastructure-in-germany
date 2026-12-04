@@ -139,7 +139,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `date=YYYY-MM-DD` (Berlin day) |
 | Location | `curated/afir_quality/` on hal, **not uploaded to R2** |
 | Size | TODO: measure (#92) |
-| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
+| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `snapshots_without_container`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
 
 #### AFIR serving files in R2
 

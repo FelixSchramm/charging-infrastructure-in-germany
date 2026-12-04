@@ -51,6 +51,8 @@ _EXCHANGE_PROTOCOL_MAP: dict[str, str] = {
     "deltaPush": "delta",
 }
 
+_logged_without_container: set[str] = set()
+
 
 def _parse_utc_timestamp(
     value: Any,
@@ -80,27 +82,54 @@ def _parse_utc_timestamp(
     return ts
 
 
-def _extract_exchange_kind(payload: dict[str, Any], offer_id: str) -> str:
+def _extract_exchange_kind(
+    payload: dict[str, Any],
+    offer_id: str,
+    *,
+    has_status_payload: bool,
+) -> tuple[str, bool]:
     """Classify the package exchange kind from ``codedExchangeProtocol``.
 
+    Dynamic status packages without a ``messageContainer`` (publication
+    directly under ``payload``) lack ``codedExchangeProtocol`` and are treated
+    as snapshots with a one-time info log per offer and run. Packages that do
+    carry a ``messageContainer`` with a missing or unknown protocol remain
+    ``"unknown"``.
+
     :param payload: parsed dynamic DATEX II JSON dictionary
-    :param offer_id: offer identifier for warning logs
-    :return: ``"snapshot"``, ``"delta"``, or ``"unknown"``
+    :param offer_id: offer identifier for log messages
+    :param has_status_payload: whether a dynamic status publication root was
+        found in ``payload``
+    :return: tuple ``(exchange_kind, without_message_container)`` where
+        ``exchange_kind`` is ``"snapshot"``, ``"delta"``, or ``"unknown"``
     """
-    mc = _as_dict(payload.get("messageContainer"))
+    raw_mc = payload.get("messageContainer")
+    if raw_mc is None and has_status_payload:
+        # Some operators (e.g. GP JOULE Connect) publish full status snapshots
+        # directly under ``payload`` without a ``messageContainer`` envelope.
+        if offer_id not in _logged_without_container:
+            _logged_without_container.add(offer_id)
+            logger.info(
+                "Dynamic package without messageContainer for offer_id=%s; "
+                "treating as exchange_kind='snapshot'",
+                offer_id,
+            )
+        return "snapshot", True
+
+    mc = _as_dict(raw_mc)
     exchange_info = _as_dict(mc.get("exchangeInformation"))
     context = _as_dict(exchange_info.get("exchangeContext"))
     protocol = _enum_value(context.get("codedExchangeProtocol"))
     kind = _EXCHANGE_PROTOCOL_MAP.get(protocol) if protocol is not None else None
     if kind is not None:
-        return kind
+        return kind, False
     logger.warning(
         "Unknown or missing codedExchangeProtocol=%r for offer_id=%s; "
         "using exchange_kind='unknown'",
         protocol,
         offer_id,
     )
-    return "unknown"
+    return "unknown", False
 
 
 def _iter_status_payload_objects(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -255,9 +284,10 @@ def parse_dynamic(
     :param fetched_at: timezone-aware fetch or receive timestamp from the raw
         record, also used as the last fallback for ``observed_at``
     :return: tuple ``(status_df, package_info)`` where ``package_info`` has
-        ``exchange_kind`` (``"snapshot"``, ``"delta"``, or ``"unknown"``) and
-        ``publication_time`` (UTC :class:`pandas.Timestamp` or ``None``),
-        ``fetched_at`` (UTC), ``payload_hash``, and ``table_references`` (IDs)
+        ``exchange_kind`` (``"snapshot"``, ``"delta"``, or ``"unknown"``),
+        ``without_message_container`` (``bool``), ``publication_time`` (UTC
+        :class:`pandas.Timestamp` or ``None``), ``fetched_at`` (UTC),
+        ``payload_hash``, and ``table_references`` (IDs)
     :raises TypeError: if ``payload`` is not a dict or ``fetched_at`` is not a
         :class:`datetime.datetime`
     :raises ValueError: if ``fetched_at`` is timezone-naive
@@ -272,10 +302,15 @@ def parse_dynamic(
         raise ValueError("fetched_at must be timezone-aware")
 
     fetched_utc = pd.Timestamp(fetched_at.astimezone(timezone.utc))
+    payload_objs = _iter_status_payload_objects(payload)
+    exchange_kind, without_message_container = _extract_exchange_kind(
+        payload, offer_id, has_status_payload=bool(payload_objs)
+    )
     # Hash the payload before adding receipt time to any observations.
     payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     package_info: dict[str, Any] = {
-        "exchange_kind": _extract_exchange_kind(payload, offer_id),
+        "exchange_kind": exchange_kind,
+        "without_message_container": without_message_container,
         "publication_time": None,
         "fetched_at": fetched_utc,
         "payload_hash": sha256(payload_json.encode()).hexdigest(),
@@ -283,7 +318,6 @@ def parse_dynamic(
     }
     publication_time: pd.Timestamp | None = None
 
-    payload_objs = _iter_status_payload_objects(payload)
     if not payload_objs:
         logger.warning("No dynamic payload root found for offer_id=%s", offer_id)
         return _empty_status_df(), package_info

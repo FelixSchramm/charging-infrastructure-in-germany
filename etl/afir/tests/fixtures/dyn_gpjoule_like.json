@@ -1,0 +1,134 @@
+{
+  "payload": {
+    "modelBaseVersionG": "3",
+    "profileNameG": "AFIR Energy Infrastructure",
+    "profileVersionG": "01-00-00",
+    "aegiEnergyInfrastructureStatusPublication": {
+      "lang": "de",
+      "publicationTime": "2026-11-30T23:30:00.000+01:00",
+      "publicationCreator": {
+        "country": "DE",
+        "nationalIdentifier": "DE-NAP-Fiktiv"
+      },
+      "headerInformation": {
+        "confidentiality": {
+          "value": "noRestriction"
+        },
+        "informationStatus": {
+          "value": "test"
+        }
+      },
+      "tableReference": [
+        {
+          "targetClass": "EnergyInfrastructureTable",
+          "idG": "a0000000-0000-4000-8000-000000000001",
+          "versionG": "1"
+        }
+      ],
+      "energyInfrastructureSiteStatus": [
+        {
+          "reference": {
+            "targetClass": "FacilityObject",
+            "idG": "a1000000-0000-4000-8000-000000000001",
+            "versionG": "1"
+          },
+          "lastUpdated": "2026-11-30T23:30:00.000+01:00",
+          "energyInfrastructureStationStatus": [
+            {
+              "reference": {
+                "targetClass": "FacilityObject",
+                "idG": "a2000000-0000-4000-8000-000000000001",
+                "versionG": "1"
+              },
+              "lastUpdated": "2026-11-30T23:30:00.000+01:00",
+              "refillPointStatus": [
+                {
+                  "aegiElectricChargingPointStatus": {
+                    "reference": {
+                      "targetClass": "FacilityObject",
+                      "idG": "a3000000-0000-4000-8000-000000000001",
+                      "versionG": "1"
+                    },
+                    "lastUpdated": "2026-11-30T23:10:00+01:00",
+                    "status": {
+                      "value": "available"
+                    }
+                  }
+                },
+                {
+                  "aegiElectricChargingPointStatus": {
+                    "reference": {
+                      "targetClass": "FacilityObject",
+                      "idG": "a3000000-0000-4000-8000-000000000002",
+                      "versionG": "1"
+                    },
+                    "lastUpdated": "2026-11-30T23:20:00+01:00",
+                    "status": {
+                      "value": "charging"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "reference": {
+                "targetClass": "FacilityObject",
+                "idG": "a2000000-0000-4000-8000-000000000002",
+                "versionG": "1"
+              },
+              "lastUpdated": "2026-11-30T23:30:00.000+01:00",
+              "refillPointStatus": [
+                {
+                  "aegiElectricChargingPointStatus": {
+                    "reference": {
+                      "targetClass": "FacilityObject",
+                      "idG": "a3000000-0000-4000-8000-000000000003",
+                      "versionG": "1"
+                    },
+                    "lastUpdated": "2026-11-29T08:00:00+01:00",
+                    "status": {
+                      "value": "outOfOrder"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "reference": {
+            "targetClass": "FacilityObject",
+            "idG": "a1000000-0000-4000-8000-000000000002",
+            "versionG": "1"
+          },
+          "lastUpdated": "2026-11-30T23:30:00.000+01:00",
+          "energyInfrastructureStationStatus": [
+            {
+              "reference": {
+                "targetClass": "FacilityObject",
+                "idG": "a2000000-0000-4000-8000-000000000003",
+                "versionG": "1"
+              },
+              "lastUpdated": "2026-11-30T23:30:00.000+01:00",
+              "refillPointStatus": [
+                {
+                  "aegiElectricChargingPointStatus": {
+                    "reference": {
+                      "targetClass": "FacilityObject",
+                      "idG": "a3000000-0000-4000-8000-000000000004",
+                      "versionG": "1"
+                    },
+                    "lastUpdated": "2026-11-30T23:25:00+01:00",
+                    "status": {
+                      "value": "available"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

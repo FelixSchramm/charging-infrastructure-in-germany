@@ -1433,6 +1433,7 @@ def test_build_day_writes_quality_report_and_logs_worst_offers(
     assert row1["event_count"] == s1.events_count
     assert row1["snapshot_count"] == 1
     assert row1["delta_count"] == 4
+    assert row1["snapshots_without_container"] == 0
     # Static master data has an offer of its own; the dynamic point without an
     # EVSE-ID is still found there by its point ID.
     assert row1["status_without_master"] == 0
@@ -1480,3 +1481,94 @@ def test_last_built_day_not_updated_when_write_quality_fails(
         build_day(DAY1, tmp_path)
 
     assert read_last_built_day(tmp_path) is None
+
+
+def test_build_day_processes_snapshots_without_message_container(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Packages without ``messageContainer`` produce events, daily rows, and quality."""
+    stat_sub = _sub(STAT_OFFER, "stat", "100")
+    dyn_sub = _sub(DYN_OFFER, "dyn", "101")
+
+    _write_raw_bytes(
+        tmp_path,
+        stat_sub,
+        (FIXTURES / "stat_small.json").read_bytes(),
+        datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+    first_doc = json.loads((FIXTURES / "dyn_gpjoule_like.json").read_text("utf-8"))
+    second_doc = copy.deepcopy(first_doc)
+    pub2 = second_doc["payload"]["aegiEnergyInfrastructureStatusPublication"]
+    pub2["publicationTime"] = "2026-11-30T23:40:00.000+01:00"
+    pt1 = pub2["energyInfrastructureSiteStatus"][0][
+        "energyInfrastructureStationStatus"
+    ][0]["refillPointStatus"][0]["aegiElectricChargingPointStatus"]
+    pt1["status"]["value"] = "charging"
+    pt1["lastUpdated"] = "2026-11-30T23:40:00+01:00"
+
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(first_doc).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 30, 1, tzinfo=timezone.utc),
+    )
+    _write_raw_bytes(
+        tmp_path,
+        dyn_sub,
+        json.dumps(second_doc).encode("utf-8"),
+        datetime(2026, 11, 30, 22, 40, 1, tzinfo=timezone.utc),
+    )
+    _write_alive_fetchlog(tmp_path, DAY1, [DYN_OFFER])
+
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_dynamic"):
+        summary = build_day(DAY1, tmp_path)
+
+    assert summary.packages_total == 2
+    assert summary.snapshots == 2
+    assert summary.deltas == 0
+    assert summary.evse_count == 3
+    assert summary.events_count == 5
+
+    events = pd.read_parquet(summary.events_path)
+    assert len(events) == 5
+    assert events["source"].tolist() == ["snapshot"] * 5
+
+    daily = pd.read_parquet(summary.daily_path).set_index("evse_id")
+    assert set(daily.index) == {EVSE_1, EVSE_2, EVSE_4}
+    assert daily.loc[EVSE_1, "available_min"] == 30
+    assert daily.loc[EVSE_1, "occupied_min"] == 20
+    assert daily.loc[EVSE_1, "occupancy_count"] == 1
+    assert daily.loc[EVSE_1, "price_kwh_time_weighted"] == pytest.approx(0.45)
+
+    quality = pd.read_parquet(summary.quality_path)
+    assert pq.read_schema(summary.quality_path).equals(QUALITY_SCHEMA)
+    qrow = quality.iloc[0]
+    assert qrow["offer_id"] == DYN_OFFER
+    assert qrow["evse_count"] == 3
+    assert qrow["event_count"] == 5
+    assert qrow["snapshot_count"] == 2
+    assert qrow["delta_count"] == 0
+    assert qrow["snapshots_without_container"] == 2
+
+    # Logged once per offer in the run, not once per package, and with no warnings.
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert warnings == []
+    notices = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "without messageContainer" in rec.getMessage()
+    ]
+    assert len(notices) == 1
+    assert f"offer_id={DYN_OFFER}" in notices[0]
+
+    # A second build_day run logs the notice once again for the new run.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_dynamic"):
+        build_day(DAY1, tmp_path)
+    rerun_notices = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "without messageContainer" in rec.getMessage()
+    ]
+    assert len(rerun_notices) == 1

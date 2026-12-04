@@ -115,7 +115,12 @@ def test_to_status_class_missing_values_warn_once(caplog: pytest.LogCaptureFixtu
 
 @pytest.mark.parametrize(
     "fixture_name",
-    ["dyn_snapshot.json", "dyn_tesla_like.json", "dyn_enbw_like.json"],
+    [
+        "dyn_snapshot.json",
+        "dyn_tesla_like.json",
+        "dyn_enbw_like.json",
+        "dyn_gpjoule_like.json",
+    ],
 )
 def test_to_status_class_with_dynamic_fixtures(
     fixture_name: str,

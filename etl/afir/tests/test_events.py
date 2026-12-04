@@ -1,5 +1,6 @@
 """Exercise event reconstruction with synthetic DATEX II packages."""
 
+import copy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -611,3 +612,58 @@ def test_empty_and_unknown_packages_yield_typed_empty_frames(master_data, sequen
     assert list(carry.columns) == STATE_COLUMNS
     assert str(events["ts"].dtype) == "datetime64[ns, UTC]"
     assert str(carry["valid"].dtype) == "bool"
+
+
+def test_snapshot_without_message_container_builds_events_and_handles_missing_points(
+    master_data,
+):
+    """Containerless snapshots behave like standard snapshots in state tracking."""
+    first_doc = load_payload(FIXTURES / "dyn_gpjoule_like.json")
+    first_pkg = parse_dynamic(first_doc, OFFER, pd.Timestamp("2026-11-30T22:30:01Z"))
+    assert first_pkg[1]["exchange_kind"] == "snapshot"
+
+    events, carry = build_events([first_pkg], *master_data, None)
+    assert events["source"].tolist() == ["snapshot"] * 4
+    assert events["refill_point_idg"].tolist() == [POINT_1, POINT_2, POINT_3, POINT_4]
+    assert events["evse_id"].tolist() == [
+        "DE*SYA*E1001*1",
+        "DE*SYA*E1001*2",
+        None,
+        "DE*SYB*E2001*1",
+    ]
+    assert events["price_kwh"].tolist() == [0.45, 0.55, 0.59, 0.49]
+    assert carry["valid"].tolist() == [True] * 4
+
+    # Follow-up containerless snapshot updates POINT_1 and omits POINT_4.
+    second_doc = copy.deepcopy(first_doc)
+    pub = second_doc["payload"]["aegiEnergyInfrastructureStatusPublication"]
+    pub["publicationTime"] = "2026-11-30T23:40:00.000+01:00"
+    pub["energyInfrastructureSiteStatus"] = pub["energyInfrastructureSiteStatus"][:1]
+    pt1 = pub["energyInfrastructureSiteStatus"][0]["energyInfrastructureStationStatus"][
+        0
+    ]["refillPointStatus"][0]["aegiElectricChargingPointStatus"]
+    pt1["status"]["value"] = "charging"
+    pt1["lastUpdated"] = "2026-11-30T23:39:00+01:00"
+    second_pkg = parse_dynamic(second_doc, OFFER, pd.Timestamp("2026-11-30T22:40:01Z"))
+
+    events2, carry2 = build_events([second_pkg], *master_data, carry)
+    assert events2["refill_point_idg"].tolist() == [POINT_1]
+    assert events2["raw_status"].tolist() == ["charging"]
+    assert events2["source"].tolist() == ["snapshot"]
+    # Missing POINT_4 keeps its carried state, identical to standard snapshots.
+    p4_state = carry2.set_index("refill_point_idg").loc[POINT_4]
+    assert p4_state["raw_status"] == "available"
+    assert bool(p4_state["valid"]) is True
+
+    # After a gap, a partial containerless snapshot revalidates only listed points.
+    gap_start = pd.Timestamp("2026-11-30T22:35:00Z")
+    _, carry_after_gap = build_events(
+        [first_pkg, second_pkg], *master_data, None, gaps=_reset_at(gap_start)
+    )
+    valid_by_point = carry_after_gap.set_index("refill_point_idg")["valid"].to_dict()
+    assert valid_by_point == {
+        POINT_1: True,
+        POINT_2: True,
+        POINT_3: True,
+        POINT_4: False,
+    }
