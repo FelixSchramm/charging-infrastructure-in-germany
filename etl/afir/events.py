@@ -15,7 +15,8 @@ from etl.afir.status import to_status_class
 
 logger = logging.getLogger(__name__)
 
-_PRICE_COLUMNS = ["price_kwh", "price_minute", "price_session", "currency"]
+_PRICE_AMOUNT_COLUMNS = ["price_kwh", "price_minute", "price_session"]
+_PRICE_COLUMNS = [*_PRICE_AMOUNT_COLUMNS, "currency", "tax_rate_assumed"]
 _POINT_COLUMNS = [
     "evse_id",
     "refill_point_idg",
@@ -37,6 +38,7 @@ class _Prices(NamedTuple):
     price_minute: float | None = None
     price_session: float | None = None
     currency: str | None = None
+    tax_rate_assumed: bool = False
 
 
 class _StaticPoint(NamedTuple):
@@ -67,13 +69,18 @@ class _State(NamedTuple):
 
 
 def _read_prices(row: Any) -> _Prices:
-    """Read the four price fields, normalizing pandas nulls to ``None``.
+    """Read the price fields and VAT-fallback flag, normalizing nulls to ``None``.
+
+    Missing ``tax_rate_assumed`` (such as in pre-#134 carry-in files) defaults
+    to ``False``.
 
     :param row: a static tariff, dynamic rate update, or carry-in row
     :return: comparable price fields
     """
     values = (row.price_kwh, row.price_minute, row.price_session, row.currency)
-    return _Prices(*(value if pd.notna(value) else None for value in values))
+    raw_assumed = getattr(row, "tax_rate_assumed", False)
+    assumed = bool(raw_assumed) if pd.notna(raw_assumed) else False
+    return _Prices(*(value if pd.notna(value) else None for value in values), assumed)
 
 
 def _static_points(sites: pd.DataFrame, rates: pd.DataFrame) -> tuple[
@@ -99,12 +106,17 @@ def _static_points(sites: pd.DataFrame, rates: pd.DataFrame) -> tuple[
         prices = _read_prices(row)
         existing = point_rates.setdefault(rate_id, prices)
         if existing != prices:
-            point_rates[rate_id] = _Prices(
-                *(
-                    initial if initial == candidate else None
-                    for initial, candidate in zip(existing, prices, strict=True)
-                )
+            merged = tuple(
+                initial if initial == candidate else None
+                for initial, candidate in zip(existing[:4], prices[:4], strict=True)
             )
+            has_amount = any(v is not None for v in merged[:3])
+            assumed = (
+                (existing.tax_rate_assumed or prices.tax_rate_assumed)
+                if has_amount
+                else False
+            )
+            point_rates[rate_id] = _Prices(*merged, assumed)
 
     by_offer: dict[str, dict[str, _StaticPoint]] = defaultdict(dict)
     by_id: dict[str, _StaticPoint | None] = {}
@@ -137,12 +149,23 @@ def _merge_prices(previous: _Prices, update: _Prices) -> _Prices:
     """
     if previous.currency and update.currency and previous.currency != update.currency:
         return update
-    return _Prices(
-        *(
-            new if new is not None else old
-            for old, new in zip(previous, update, strict=True)
-        )
+    merged = tuple(
+        new if new is not None else old
+        for old, new in zip(previous[:4], update[:4], strict=True)
     )
+    update_has_amount = any(v is not None for v in update[:3])
+    if not update_has_amount:
+        assumed = previous.tax_rate_assumed
+    elif update.tax_rate_assumed:
+        assumed = True
+    elif all(
+        new is not None or merged_val is None
+        for new, merged_val in zip(update[:3], merged[:3], strict=True)
+    ):
+        assumed = False
+    else:
+        assumed = previous.tax_rate_assumed
+    return _Prices(*merged, assumed)
 
 
 def _update_point_prices(
@@ -248,7 +271,10 @@ def _frame(rows: Iterable[tuple], columns: list[str]) -> pd.DataFrame:
     """
     frame = pd.DataFrame(rows, columns=columns, dtype=object)
     frame["ts"] = pd.to_datetime(frame["ts"], utc=True).astype("datetime64[ns, UTC]")
-    types = dict.fromkeys(_PRICE_COLUMNS[:-1], "float64")
+    types: dict[str, str] = {
+        **dict.fromkeys(_PRICE_AMOUNT_COLUMNS, "float64"),
+        "tax_rate_assumed": "bool",
+    }
     if "valid" in columns:
         types["valid"] = "bool"
     return frame.astype(types)

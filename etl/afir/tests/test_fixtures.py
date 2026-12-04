@@ -380,3 +380,27 @@ def test_gls_like_variant():
 
     other_type = by_id["d3000000-0000-4000-8000-000000000005"]["externalIdentifier"][0]
     assert other_type["typeOfIdentifier"]["extendedValueG"] == "stationIdBNetzA"
+
+
+def test_eclearing_like_variant():
+    """Verify e-clearing-like static fixture: net without taxRate and skipped types.
+
+    :return: None
+    """
+    doc = load("stat_eclearing_like.json")
+    points = list(static_points(doc))
+    assert len(points) == 2
+
+    prices = [
+        price
+        for _, _, point in points
+        for energy in point["electricEnergy"]
+        for rate in energy["energyRate"]
+        for price in rate["energyPrice"]
+    ]
+    assert prices
+    assert all(p["taxIncluded"] is False and "taxRate" not in p for p in prices)
+    price_types = {p["priceType"]["value"] for p in prices}
+    assert {"pricePerKWh", "pricePerMinute", "flatRate", "other", "parkingFee"} <= (
+        price_types
+    )

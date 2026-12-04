@@ -1,0 +1,258 @@
+{
+  "payload": {
+    "modelBaseVersionG": "3",
+    "profileNameG": "AFIR Energy Infrastructure",
+    "profileVersionG": "01-00-00",
+    "aegiEnergyInfrastructureTablePublication": {
+      "lang": "de",
+      "publicationTime": "2026-12-04T06:00:00+01:00",
+      "publicationCreator": {
+        "country": "NL",
+        "nationalIdentifier": "NL-NAP-Fiktiv-EC"
+      },
+      "headerInformation": {
+        "confidentiality": {
+          "value": "noRestriction"
+        },
+        "informationStatus": {
+          "value": "test"
+        }
+      },
+      "energyInfrastructureTable": [
+        {
+          "idG": "e0000000-0000-4000-8000-000000000001",
+          "versionG": "1",
+          "tableName": "Synthetische e-clearing-Variante",
+          "energyInfrastructureSite": [
+            {
+              "idG": "e1000000-0000-4000-8000-000000000001",
+              "versionG": "1",
+              "lastUpdated": "2026-12-04T06:00:00+01:00",
+              "informationWebsite": [
+                {
+                  "urlLinkAddress": "https://beispiel-syc.example/standort-1"
+                }
+              ],
+              "operatingHours": {
+                "afacOpenAllHours": {}
+              },
+              "locationReference": {
+                "locAreaLocation": {
+                  "coordinatesForDisplay": {
+                    "latitude": 52.52008,
+                    "longitude": 13.4049
+                  },
+                  "locLocationExtensionG": {
+                    "FacilityLocation": {
+                      "address": {
+                        "postcode": "10115",
+                        "city": {
+                          "values": [
+                            {
+                              "lang": "de",
+                              "value": "Berlin"
+                            }
+                          ]
+                        },
+                        "countryCode": "DE"
+                      }
+                    }
+                  }
+                }
+              },
+              "operator": {
+                "afacAnOrganisation": {
+                  "name": {
+                    "values": [
+                      {
+                        "lang": "de",
+                        "value": "Synthetik Hub GmbH"
+                      }
+                    ]
+                  },
+                  "externalIdentifier": [
+                    {
+                      "identifier": "DE*SYC",
+                      "typeOfIdentifier": {
+                        "value": "extendedG",
+                        "extendedValueG": "operatorId"
+                      }
+                    }
+                  ]
+                }
+              },
+              "energyInfrastructureStation": [
+                {
+                  "idG": "e2000000-0000-4000-8000-000000000001",
+                  "versionG": "1",
+                  "lastUpdated": "2026-12-04T06:00:00+01:00",
+                  "operatingHours": {
+                    "afacOpenAllHours": {}
+                  },
+                  "locationReference": {
+                    "locPointLocation": {
+                      "coordinatesForDisplay": {
+                        "latitude": 52.52008,
+                        "longitude": 13.4049
+                      },
+                      "locLocationExtensionG": {
+                        "FacilityLocation": {
+                          "address": {
+                            "postcode": "10115",
+                            "city": {
+                              "values": [
+                                {
+                                  "lang": "de",
+                                  "value": "Berlin"
+                                }
+                              ]
+                            },
+                            "countryCode": "DE"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "numberOfRefillPoints": 2,
+                  "refillPoint": [
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "e3000000-0000-4000-8000-000000000001",
+                        "versionG": "1",
+                        "lastUpdated": "2026-12-04T06:00:00+01:00",
+                        "externalIdentifier": [
+                          {
+                            "identifier": "DE*SYC*E0001*1",
+                            "typeOfIdentifier": {
+                              "value": "extendedG",
+                              "extendedValueG": "evseId"
+                            }
+                          }
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2COMBO"
+                            },
+                            "maxPowerAtSocket": 150000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "e4000000-0000-4000-8000-000000000001",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.5,
+                                    "taxIncluded": false
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerMinute"
+                                    },
+                                    "value": 0.1,
+                                    "taxIncluded": false
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "flatRate"
+                                    },
+                                    "value": 1.0,
+                                    "taxIncluded": false
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "other"
+                                    },
+                                    "value": 0.25,
+                                    "taxIncluded": false
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "aegiElectricChargingPoint": {
+                        "idG": "e3000000-0000-4000-8000-000000000002",
+                        "versionG": "1",
+                        "lastUpdated": "2026-12-04T06:00:00+01:00",
+                        "externalIdentifier": [
+                          {
+                            "identifier": "DE*SYC*E0001*2",
+                            "typeOfIdentifier": {
+                              "value": "extendedG",
+                              "extendedValueG": "evseId"
+                            }
+                          }
+                        ],
+                        "connector": [
+                          {
+                            "connectorType": {
+                              "value": "iec62196T2"
+                            },
+                            "maxPowerAtSocket": 22000
+                          }
+                        ],
+                        "electricEnergy": [
+                          {
+                            "energyRate": [
+                              {
+                                "idG": "e4000000-0000-4000-8000-000000000002",
+                                "ratePolicy": {
+                                  "value": "adHoc"
+                                },
+                                "applicableCurrency": [
+                                  "EUR"
+                                ],
+                                "energyPrice": [
+                                  {
+                                    "priceType": {
+                                      "value": "pricePerKWh"
+                                    },
+                                    "value": 0.4,
+                                    "taxIncluded": false
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "other"
+                                    },
+                                    "value": 0.5,
+                                    "taxIncluded": false
+                                  },
+                                  {
+                                    "priceType": {
+                                      "value": "parkingFee"
+                                    },
+                                    "value": 2.0,
+                                    "taxIncluded": false
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

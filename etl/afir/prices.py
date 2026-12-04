@@ -36,6 +36,7 @@ DAILY_PRICE_COLUMNS = [
     *_OUTPUT_AMOUNTS,
     "currency",
     "price_change_count",
+    "tax_rate_assumed",
 ]
 # Gross prices from parse_static / parse_dynamic have four decimals; rounding
 # the weighted mean to the same precision only removes floating-point noise.
@@ -64,19 +65,31 @@ def _timeline(
         (the event itself happened on the day)
     """
     day_ns = int((end - start).total_seconds()) * _NS_PER_SECOND
+    price_cols = [*_PRICES, "tax_rate_assumed"]
     if carry_in is None:
-        carry_in = pd.DataFrame(columns=[*_KEY, *_PRICES])
-    carried = carry_in.loc[carry_in["evse_id"].notna(), [*_KEY, *_PRICES]]
+        carry_in = pd.DataFrame(columns=[*_KEY, *price_cols])
+    else:
+        carry_in = carry_in.copy()
+        if "tax_rate_assumed" not in carry_in.columns:
+            carry_in["tax_rate_assumed"] = False
+    carried = carry_in.loc[carry_in["evse_id"].notna(), [*_KEY, *price_cols]].copy()
     # A missing carry-in is built without dtypes; concat needs matching floats.
     carried = carried.astype(dict.fromkeys(_AMOUNTS, "float64"))
+    carried["tax_rate_assumed"] = carried["tax_rate_assumed"].eq(True)
     # Earlier events stay: a package fetched after midnight can report a price
     # change from before it, and only this day's run sees that package.
-    changes = events.loc[
-        events["evse_id"].notna() & (events["ts"] < end), [*_KEY, *_PRICES, "ts"]
-    ]
+    event_rows = events
+    if "tax_rate_assumed" not in event_rows.columns:
+        event_rows = event_rows.assign(tax_rate_assumed=False)
+    changes = event_rows.loc[
+        event_rows["evse_id"].notna() & (event_rows["ts"] < end),
+        [*_KEY, *price_cols, "ts"],
+    ].copy()
+    changes["tax_rate_assumed"] = changes["tax_rate_assumed"].eq(True)
     keys = pd.concat([changes[_KEY], carried[_KEY]]).drop_duplicates()
 
     initial = keys.merge(carried, on=_KEY, how="left").assign(t=0, inside=False)
+    initial["tax_rate_assumed"] = initial["tax_rate_assumed"].eq(True)
     changes = changes.assign(
         t=(changes["ts"] - start).astype("timedelta64[ns]").astype("int64"),
         inside=changes["ts"] >= start,
@@ -175,6 +188,9 @@ def daily_prices(
     )
     currencies = timeline.loc[duration > 0].groupby(_KEY)["currency"]
     result["currency"] = currencies.first().astype(object)
+    has_price = timeline[_AMOUNTS].notna().any(axis=1)
+    assumed_active = (duration > 0) & has_price & timeline["tax_rate_assumed"].eq(True)
+    result["tax_rate_assumed"] = assumed_active.groupby(by_point).any().astype("bool")
     mixed = currencies.nunique() > 1
     if mixed.any():
         logger.warning(
@@ -185,5 +201,6 @@ def daily_prices(
         )
         result.loc[mixed, _OUTPUT_AMOUNTS] = float("nan")
         result.loc[mixed, "currency"] = None
+        result.loc[mixed, "tax_rate_assumed"] = False
     result["price_change_count"] = _change_count(timeline).astype("int64")
     return result.reset_index()[DAILY_PRICE_COLUMNS]

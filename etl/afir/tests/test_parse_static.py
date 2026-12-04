@@ -485,8 +485,8 @@ def test_session_prices_and_free_tariff():
     assert by_rate.loc["r-free", "price_session"] == 0.0
 
 
-def test_net_price_without_tax_rate_leaves_gross_none(caplog):
-    """Warn and leave gross price NaN when ``taxIncluded=False`` lacks ``taxRate``.
+def test_net_price_without_tax_rate_assumes_country_vat(caplog):
+    """Assume default DE (19 %) VAT when ``taxIncluded=False`` lacks ``taxRate``.
 
     :param caplog: pytest log capture fixture
     :return: None
@@ -505,13 +505,16 @@ def test_net_price_without_tax_rate_leaves_gross_none(caplog):
         }
     ]
     doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
-    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_static"):
         _, tariffs_df = parse_static(doc, offer_id="offer-notax")
 
-    assert "without taxRate" in caplog.text
-    assert pd.isna(tariffs_df.iloc[0]["price_kwh"])
-    assert tariffs_df.iloc[0]["price_kwh_raw"] == pytest.approx(0.50)
-    assert bool(tariffs_df.iloc[0]["tax_included"]) is False
+    assert "Assumed fallback VAT rate" in caplog.text
+    row = tariffs_df.iloc[0]
+    assert row["price_kwh"] == pytest.approx(0.595)
+    assert row["price_kwh_raw"] == pytest.approx(0.50)
+    assert bool(row["tax_included"]) is False
+    assert row["tax_rate"] == pytest.approx(19.0)
+    assert bool(row["tax_rate_assumed"]) is True
 
 
 def test_non_numeric_station_operator_id_bnetza_ignored():
@@ -629,7 +632,8 @@ def test_zero_price_empty_price_and_unknown_price_type(caplog):
     with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
         _, tariffs_df = parse_static(doc, offer_id="offer-misc")
 
-    assert "Ignoring unsupported priceType='parkingFee'" in caplog.text
+    assert "parkingFee=1" in caplog.text
+    assert tariffs_df.attrs["skipped_price_types"] == {"parkingFee": 1}
     by_rate = tariffs_df.set_index("energy_rate_idg")
     assert len(tariffs_df) == 2
     assert bool(by_rate.loc["r-zero", "is_free"]) is True
@@ -691,6 +695,9 @@ def test_point_adhoc_overrides_station_tariff_while_contract_inherits():
 def test_zero_kwh_with_unpriced_net_minute_not_marked_free(caplog):
     """Do not infer ``is_free`` when a non-zero net price lacks ``taxRate``.
 
+    Covers both the default DE VAT fallback (gross becomes non-zero) and an
+    unknown country code (gross remains NaN while raw is non-zero).
+
     :param caplog: pytest log capture fixture
     :return: None
     """
@@ -710,15 +717,39 @@ def test_zero_kwh_with_unpriced_net_minute_not_marked_free(caplog):
         }
     ]
     doc = _wrap_point({"idG": "DE*TST*E1", "electricEnergy": [{"energyRate": rates}]})
-    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
-        _, tariffs_df = parse_static(doc, offer_id="offer-mixed")
+    _, tariffs_df = parse_static(doc, offer_id="offer-mixed")
 
-    assert "without taxRate" in caplog.text
     row = tariffs_df.iloc[0]
     assert bool(row["is_free"]) is False
     assert row["price_kwh"] == 0.0
-    assert pd.isna(row["price_minute"])
+    assert row["price_minute"] == pytest.approx(0.238)
     assert row["price_minute_raw"] == pytest.approx(0.20)
+    assert bool(row["tax_rate_assumed"]) is True
+
+    # Unknown country leaves gross NaN, and still must not mark the tariff free.
+    unknown_station = {
+        "locationReference": {
+            "locPointLocation": {
+                "locLocationExtensionG": {
+                    "FacilityLocation": {"address": {"countryCode": "XX"}}
+                }
+            }
+        }
+    }
+    doc_unknown = _wrap_point(
+        {"idG": "XX*TST*E1", "electricEnergy": [{"energyRate": rates}]},
+        station_extra=unknown_station,
+    )
+    with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_static"):
+        _, tariffs_unknown = parse_static(doc_unknown, offer_id="offer-unknown-cc")
+
+    assert "unknown country_code='XX'" in caplog.text
+    row_unknown = tariffs_unknown.iloc[0]
+    assert bool(row_unknown["is_free"]) is False
+    assert row_unknown["price_kwh"] == 0.0
+    assert pd.isna(row_unknown["price_minute"])
+    assert row_unknown["price_minute_raw"] == pytest.approx(0.20)
+    assert bool(row_unknown["tax_rate_assumed"]) is False
 
 
 # ---------------------------------------------------------------------------
@@ -885,3 +916,188 @@ def test_evse_id_explicit_beats_untyped_and_rejects_other_types_and_bad_lengths(
             offer_id="o1",
         )
         assert df_len.iloc[0]["evse_id"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Fixture: stat_eclearing_like.json & VAT fallback / skipped price types (#134)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_static_eclearing_like_fixture(caplog):
+    """Parse ``stat_eclearing_like.json``: DE 19 % fallback and skipped price types.
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "stat_eclearing_like.json")
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_static"):
+        points_df, tariffs_df = parse_static(doc, offer_id="offer-eclearing")
+
+    assert list(tariffs_df.columns) == TARIFF_COLUMNS
+    assert len(points_df) == 2
+    assert len(tariffs_df) == 2
+    assert tariffs_df["tax_rate_assumed"].tolist() == [True, True]
+    assert tariffs_df["tax_rate"].tolist() == [pytest.approx(19.0), pytest.approx(19.0)]
+
+    by_point = tariffs_df.set_index("refill_point_idg")
+    p1 = by_point.loc["e3000000-0000-4000-8000-000000000001"]
+    assert p1["price_kwh"] == pytest.approx(0.595)
+    assert p1["price_minute"] == pytest.approx(0.119)
+    assert p1["price_session"] == pytest.approx(1.19)
+    assert p1["price_kwh_raw"] == pytest.approx(0.5)
+    assert p1["price_minute_raw"] == pytest.approx(0.1)
+    assert p1["price_session_raw"] == pytest.approx(1.0)
+    assert bool(p1["tax_rate_assumed"]) is True
+
+    p2 = by_point.loc["e3000000-0000-4000-8000-000000000002"]
+    assert p2["price_kwh"] == pytest.approx(0.476)
+    assert pd.isna(p2["price_minute"])
+    assert pd.isna(p2["price_session"])
+    assert bool(p2["tax_rate_assumed"]) is True
+
+    # Skipped price types are counted once per entry, summarized in one warning.
+    assert tariffs_df.attrs["skipped_price_types"] == {"other": 2, "parkingFee": 1}
+    skip_warnings = [
+        rec for rec in caplog.records if "Skipped unsupported priceType" in rec.message
+    ]
+    assert len(skip_warnings) == 1
+    assert "other=2" in skip_warnings[0].message
+    assert "parkingFee=1" in skip_warnings[0].message
+
+
+@pytest.mark.parametrize(
+    ("tax_included", "tax_rate", "country", "expected_gross", "expected_assumed"),
+    [
+        (True, None, "DE", 0.50, False),
+        (True, 19, "DE", 0.50, False),
+        (None, None, "DE", 0.50, False),
+        (None, 19, "DE", 0.50, False),
+        (False, 19, "DE", 0.595, False),
+        (False, 7, "DE", 0.535, False),
+        (False, None, "DE", 0.595, True),
+        (False, None, "AT", 0.60, True),
+        (False, None, "ch", 0.5405, True),
+        (False, None, None, 0.595, True),
+    ],
+)
+def test_static_tax_combinations_and_country_lookup(
+    tax_included, tax_rate, country, expected_gross, expected_assumed
+):
+    """Cover ``taxIncluded`` true/false/missing, explicit ``taxRate``, and countries.
+
+    :param tax_included: ``taxIncluded`` JSON value, or ``None`` to omit
+    :param tax_rate: ``taxRate`` JSON value, or ``None`` to omit
+    :param country: station ``countryCode``, or ``None`` to omit
+    :param expected_gross: expected gross kWh price
+    :param expected_assumed: expected ``tax_rate_assumed`` boolean
+    :return: None
+    """
+    price: dict[str, Any] = {"priceType": {"value": "pricePerKWh"}, "value": 0.50}
+    if tax_included is not None:
+        price["taxIncluded"] = tax_included
+    if tax_rate is not None:
+        price["taxRate"] = tax_rate
+
+    station_extra = None
+    if country is not None:
+        station_extra = {
+            "locationReference": {
+                "locPointLocation": {
+                    "locLocationExtensionG": {
+                        "FacilityLocation": {"address": {"countryCode": country}}
+                    }
+                }
+            }
+        }
+    doc = _wrap_point(
+        {
+            "idG": "DE*TST*E1",
+            "electricEnergy": [
+                {
+                    "energyRate": [
+                        {
+                            "idG": "r1",
+                            "ratePolicy": {"value": "adHoc"},
+                            "applicableCurrency": ["EUR"],
+                            "energyPrice": [price],
+                        }
+                    ]
+                }
+            ],
+        },
+        station_extra=station_extra,
+    )
+
+    _, tariffs_df = parse_static(doc, offer_id="offer-tax-matrix")
+    row = tariffs_df.iloc[0]
+    assert row["price_kwh"] == pytest.approx(expected_gross)
+    assert bool(row["tax_rate_assumed"]) is expected_assumed
+    assert tariffs_df.attrs["skipped_price_types"] == {}
+
+
+def test_static_site_country_fallback_and_multiwindow_skipped_counted_once():
+    """Fall back to site ``countryCode`` and count multi-window skipped types once.
+
+    :return: None
+    """
+    doc = _wrap_point(
+        {
+            "idG": "AT*TST*E1",
+            "electricEnergy": [
+                {
+                    "energyRate": [
+                        {
+                            "idG": "r1",
+                            "ratePolicy": {"value": "adHoc"},
+                            "applicableCurrency": ["EUR"],
+                            "energyPrice": [
+                                {
+                                    "priceType": {"value": "pricePerKWh"},
+                                    "value": 0.50,
+                                    "taxIncluded": False,
+                                },
+                                {
+                                    "priceType": {"value": "other"},
+                                    "value": 1.0,
+                                    "overallPeriod": {
+                                        "validPeriod": [
+                                            {
+                                                "recurringTimePeriodOfDay": [
+                                                    {
+                                                        "startTimeOfPeriod": "00:00:00",
+                                                        "endTimeOfPeriod": "06:00:00",
+                                                    },
+                                                    {
+                                                        "startTimeOfPeriod": "06:00:00",
+                                                        "endTimeOfPeriod": "24:00:00",
+                                                    },
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                },
+                                {"value": 2.0},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+    )
+    site = doc["payload"]["aegiEnergyInfrastructureTablePublication"][
+        "energyInfrastructureTable"
+    ][0]["energyInfrastructureSite"][0]
+    site["locationReference"] = {
+        "locAreaLocation": {
+            "locLocationExtensionG": {
+                "FacilityLocation": {"address": {"countryCode": "AT"}}
+            }
+        }
+    }
+
+    _, tariffs_df = parse_static(doc, offer_id="offer-site-at")
+    row = tariffs_df.iloc[0]
+    assert row["price_kwh"] == pytest.approx(0.60)
+    assert row["tax_rate"] == pytest.approx(20.0)
+    assert bool(row["tax_rate_assumed"]) is True
+    assert tariffs_df.attrs["skipped_price_types"] == {"missing": 1, "other": 1}

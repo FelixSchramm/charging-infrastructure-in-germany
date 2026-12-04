@@ -103,7 +103,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `year=YYYY/month=MM` |
 | Location | `curated/afir_events/` on hal |
 | Size | TODO: measure (#92) |
-| Notes | One row per real change of status class or price field per charging point (`evse_id`, `refill_point_idg`, `offer_id`, `ts`, `status_class`, `raw_status`, prices, `currency`, `source` = `snapshot|delta|gap`). Built from the state model below. |
+| Notes | One row per real change of status class or price field per charging point (`evse_id`, `refill_point_idg`, `offer_id`, `ts`, `status_class`, `raw_status`, prices, `currency`, `tax_rate_assumed`, `source` = `snapshot|delta|gap`). Built from the state model below. |
 
 #### `afir_daily` — one row per charging point and day
 
@@ -115,7 +115,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `date=YYYY-MM-DD` (Berlin day) |
 | Location | `curated/afir_daily/` on hal |
 | Size | TODO: measure (#92) |
-| Notes | Schema (from #82): `date`, `evse_id`, `offer_id`, `occupied_min`, `available_min`, `out_of_order_min`, `unknown_min`, `coverage_pct`, `utilization_pct`, `utilization_0622_pct`, `occupancy_count`, `price_kwh_min`, `price_kwh_max`, `price_kwh_time_weighted`, `price_minute`, `price_session`, `currency`, `price_change_count`. |
+| Notes | Schema (from #82, extended in #134): `date`, `evse_id`, `offer_id`, `occupied_min`, `available_min`, `out_of_order_min`, `unknown_min`, `coverage_pct`, `utilization_pct`, `utilization_0622_pct`, `occupancy_count`, `price_kwh_min`, `price_kwh_max`, `price_kwh_time_weighted`, `price_minute`, `price_session`, `currency`, `price_change_count`, `tax_rate_assumed` (`bool`, `True` if any active price during the day used the country VAT fallback for a net price without `taxRate`). |
 
 #### `afir_sites` — static master data
 
@@ -139,7 +139,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `date=YYYY-MM-DD` (Berlin day) |
 | Location | `curated/afir_quality/` on hal, **not uploaded to R2** |
 | Size | TODO: measure (#92) |
-| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `evse_id_fallback_pct`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `snapshots_without_container`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
+| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `skipped_price_count`, `skipped_price_types` (JSON object mapping skipped unsupported `priceType` to count across linked static and dynamic packages, or `NULL` when zero, #134), `status_without_master`, `points_without_evse_id`, `evse_id_fallback_pct`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `snapshots_without_container`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
 
 #### AFIR serving files in R2
 

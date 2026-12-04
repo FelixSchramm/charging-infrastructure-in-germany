@@ -96,6 +96,7 @@ DAILY_SCHEMA = pa.schema(
         pa.field("price_session", pa.float64()),
         pa.field("currency", pa.string()),
         pa.field("price_change_count", pa.int32()),
+        pa.field("tax_rate_assumed", pa.bool_(), nullable=False),
     ]
 )
 
@@ -113,6 +114,7 @@ STATE_SCHEMA = pa.schema(
         pa.field("price_minute", pa.float64()),
         pa.field("price_session", pa.float64()),
         pa.field("currency", pa.string()),
+        pa.field("tax_rate_assumed", pa.bool_(), nullable=False),
         pa.field("valid", pa.bool_(), nullable=False),
         pa.field("energy_rate_idg", pa.string()),
     ]

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -29,7 +31,7 @@ DAY = date(2026, 12, 1)
 DAY_END = "2026-12-01T23:00:00+00:00"
 
 
-def _facts(**overrides: int) -> dict[str, int]:
+def _facts(**overrides: Any) -> dict[str, Any]:
     """Create stream facts with zero counts unless overridden.
 
     :param overrides: values replacing the defaults
@@ -42,6 +44,7 @@ def _facts(**overrides: int) -> dict[str, int]:
         "snapshot_count": 0,
         "delta_count": 0,
         "snapshots_without_container": 0,
+        "skipped_price_types": {},
         **overrides,
     }
 
@@ -135,8 +138,12 @@ def test_stream_facts_counts_distinct_planned_and_removed_points():
         "snapshot_count": 3,
         "delta_count": 7,
         "snapshots_without_container": 0,
+        "skipped_price_types": {},
     }
     assert stream_facts(events, carry_in, 3, 7, 2)["snapshots_without_container"] == 2
+    assert stream_facts(
+        events, carry_in, 3, 7, 0, {"other": 4, "zero": 0, "parkingFee": 1}
+    )["skipped_price_types"] == {"other": 4, "parkingFee": 1}
     assert stream_facts(events, None, 0, 0)["planned_points"] == 1
 
 
@@ -199,6 +206,8 @@ def test_build_quality_row_values():
     assert row["mean_coverage_pct"] == pytest.approx(50.0)
     assert row["unknown_pct"] == pytest.approx(50.0)
     assert row["points_without_price"] == 1
+    assert row["skipped_price_count"] == 0
+    assert pd.isna(row["skipped_price_types"])
     assert row["status_without_master"] == 2
     assert row["points_without_evse_id"] == 1
     assert pd.isna(row["evse_id_fallback_pct"])
@@ -244,9 +253,10 @@ def test_build_quality_own_offer_beats_ambiguous_point_ids():
 def test_build_quality_offer_without_data_has_empty_metrics():
     """An offer without points, feed log or register has null shares, not zero."""
     sites = _sites([("stat-a", "p1", "E1", None)])
-    # Legacy facts dicts without ``snapshots_without_container`` default to 0.
+    # Legacy facts dicts without newer optional keys default to 0 / empty.
     legacy_facts = _facts()
     legacy_facts.pop("snapshots_without_container")
+    legacy_facts.pop("skipped_price_types")
     facts = {"dyn-c": legacy_facts, "dyn-d": _facts()}
 
     quality = build_quality(
@@ -435,3 +445,47 @@ def test_log_worst_offers_is_silent_without_offers(caplog: pytest.LogCaptureFixt
         log_worst_offers(empty)
 
     assert caplog.records == []
+
+
+def test_build_quality_combines_static_and_dynamic_skipped_price_types(tmp_path: Path):
+    """Static and dynamic skipped price counts merge per offer and serialize cleanly."""
+    sites = _sites(
+        [
+            ("stat-ec", "p1", "DE*SYC*E1", None),
+            ("stat-clean", "p2", "DE*SYA*E1", None),
+        ]
+    )
+    state = _state({"dyn-ec": ["p1"], "dyn-clean": ["p2"], "same-offer": []})
+    facts = {
+        "dyn-ec": _facts(skipped_price_types={"other": 3, "reservationFee": 1}),
+        "dyn-clean": _facts(),
+        "same-offer": _facts(),
+    }
+    static_skipped = {
+        "stat-ec": {"other": 10, "parkingFee": 2},
+        "same-offer": {"other": 5},
+    }
+
+    quality = build_quality(
+        DAY,
+        facts,
+        _daily([]),
+        state,
+        sites,
+        [],
+        static_skipped_price_types=static_skipped,
+    )
+    path = write_quality(quality, tmp_path, DAY)
+    assert pq.read_schema(path).equals(QUALITY_SCHEMA)
+    written = pd.read_parquet(path).set_index("offer_id")
+
+    assert written.loc["dyn-ec", "skipped_price_count"] == 16
+    assert json.loads(written.loc["dyn-ec", "skipped_price_types"]) == {
+        "other": 13,
+        "parkingFee": 2,
+        "reservationFee": 1,
+    }
+    assert written.loc["dyn-clean", "skipped_price_count"] == 0
+    assert pd.isna(written.loc["dyn-clean", "skipped_price_types"])
+    assert written.loc["same-offer", "skipped_price_count"] == 5
+    assert json.loads(written.loc["same-offer", "skipped_price_types"]) == {"other": 5}

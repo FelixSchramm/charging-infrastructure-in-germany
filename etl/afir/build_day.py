@@ -40,8 +40,9 @@ import re
 import tempfile
 import time
 import zlib
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,7 @@ from etl.afir.output import (
     write_sites,
     write_state,
 )
-from etl.afir.parser.parse_dynamic import _logged_without_container, parse_dynamic
+from etl.afir.parser.parse_dynamic import _reset_log_caches, parse_dynamic
 from etl.afir.parser.parse_static import (
     POINT_COLUMNS,
     _empty_points_df,
@@ -125,6 +126,7 @@ EVENT_SCHEMA = pa.schema(
         pa.field("price_minute", pa.float64()),
         pa.field("price_session", pa.float64()),
         pa.field("currency", pa.string()),
+        pa.field("tax_rate_assumed", pa.bool_(), nullable=False),
         pa.field("source", pa.string(), nullable=False),
     ]
 )
@@ -178,6 +180,7 @@ class _PackageStats:
     snapshots: int = 0
     deltas: int = 0
     snapshots_without_container: int = 0
+    skipped_price_types: Counter[str] = field(default_factory=Counter)
 
 
 def _parse_iso_day(value: date | str) -> date:
@@ -383,6 +386,7 @@ def _load_static_master_data(
 
     point_frames: list[pd.DataFrame] = []
     tariff_frames: list[pd.DataFrame] = []
+    static_skipped_by_offer: dict[str, dict[str, int]] = {}
     handled_offers: set[str] = set()
 
     for offer_dir in _iter_offer_dirs(stat_root):
@@ -392,6 +396,9 @@ def _load_static_master_data(
             continue
         payload, arrived_at = found
         sites, rates = parse_static(payload, offer_id)
+        offer_skipped = rates.attrs.get("skipped_price_types")
+        if offer_skipped:
+            static_skipped_by_offer[offer_id] = dict(offer_skipped)
         if not rates.empty:
             tariff_frames.append(rates)
 
@@ -425,6 +432,7 @@ def _load_static_master_data(
         if tariff_frames
         else _empty_tariffs_df()
     )
+    rates_df.attrs["skipped_price_types_by_offer"] = static_skipped_by_offer
     return sites_df, rates_df
 
 
@@ -488,6 +496,9 @@ def _iter_dynamic_packages(
                     stats.snapshots_without_container += 1
             elif kind == "delta":
                 stats.deltas += 1
+            pkg_skipped = package_info.get("skipped_price_types")
+            if pkg_skipped:
+                stats.skipped_price_types.update(pkg_skipped)
             yield status_df, package_info
 
 
@@ -661,7 +672,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     :raises OSError: if an output file cannot be written
     """
     started = time.monotonic()
-    _logged_without_container.clear()
+    _reset_log_caches()
     partition_day = _parse_iso_day(day)
     base_dir = Path(data_dir)
     start_utc, end_utc = day_bounds_utc(partition_day)
@@ -683,7 +694,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     fetchlog_offers = set(alive_df["offer_id"]) if not alive_df.empty else set()
 
     stats_by_offer: dict[str, _PackageStats] = {}
-    quality_facts: dict[str, dict[str, int]] = {}
+    quality_facts: dict[str, dict[str, Any]] = {}
     events_count = 0
     daily_frames: list[pd.DataFrame] = []
     carry_frames: list[pd.DataFrame] = []
@@ -739,6 +750,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
                     offer_stats.snapshots,
                     offer_stats.deltas,
                     offer_stats.snapshots_without_container,
+                    offer_stats.skipped_price_types,
                 )
 
                 offer_minutes = state_minutes(
@@ -793,7 +805,13 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     state_path = write_state(all_carry_out, base_dir, partition_day)
     sites_path = write_sites(enriched_sites, base_dir, partition_day)
     quality = build_quality(
-        partition_day, quality_facts, all_daily, all_carry_out, enriched_sites, fetchlog
+        partition_day,
+        quality_facts,
+        all_daily,
+        all_carry_out,
+        enriched_sites,
+        fetchlog,
+        static_skipped_price_types=rates_df.attrs.get("skipped_price_types_by_offer"),
     )
     quality_path = write_quality(quality, base_dir, partition_day)
     serving_result = build_serving(base_dir)
