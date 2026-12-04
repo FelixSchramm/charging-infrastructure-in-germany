@@ -6,8 +6,9 @@ stores each payload unchanged via :func:`etl.afir.collector.raw.append_raw`
 ``putSnapshotDataOutput`` receipt (``returnStatus = ack``).
 
 Uses the Python standard library :class:`http.server.ThreadingHTTPServer` so
-the container needs no extra runtime dependencies; Cloudflare Tunnel (#95)
-terminates TLS and fronts the receiver on the internal Docker network.
+the container needs no extra runtime dependencies; Tailscale Funnel (#95)
+terminates TLS on the host and forwards the public ``/push`` path to the
+receiver, which is published on the host loopback interface only.
 """
 
 from __future__ import annotations

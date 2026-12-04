@@ -51,45 +51,54 @@ gzip-komprimiert deutlich weniger. Bei 7 Tagen Aufbewahrung auf der microSD
 unkritisch. Für alle Abos wird die Menge nach dem Tesla-Test gemessen, bevor
 weitere Abos umgestellt werden.
 
-## Entscheidung: Cloudflare Tunnel
+## Entscheidung: Tailscale Funnel
 
-| | Cloudflare Tunnel | Tailscale Funnel |
+| | Tailscale Funnel (gewählt) | Cloudflare Tunnel (Alternative) |
 |---|---|---|
-| Kosten | Domain, ca. 5–15 € im Jahr; Tunnel, Zertifikat und DDoS-Schutz im Free-Tarif | 0 € (Adresse `….ts.net` vorhanden) |
-| Eigene Domain | ja, nötig | nicht möglich |
-| DDoS-Schutz, Firewall, Rate-Limit | ja | nein |
-| Bandbreite | für den Zweck ausreichend | begrenzt, Grenze nicht dokumentiert |
-| Läuft schon auf hal | nein | ja (für einen anderen Dienst) |
-| Passt zum Rest | R2 und Dashboard liegen bei Cloudflare | – |
+| Kosten | 0 € (Free-Tarif, Adresse `<host>.<tailnet>.ts.net` vorhanden) | Domain ca. 5–15 € im Jahr, Rest im Free-Tarif |
+| Eigene Domain | nicht möglich, Name `….ts.net` | ja, nötig |
+| Zertifikat | automatisch (Let's Encrypt), TLS endet auf hal | automatisch, TLS endet bei Cloudflare |
+| DDoS-Schutz, Firewall, Rate-Limit | nein | ja |
+| Bandbreite | begrenzt, Grenze nicht dokumentiert | für den Zweck ausreichend |
+| Läuft schon auf hal | ja (Funnel aktiv für einen anderen Dienst) | nein (`cloudflared` fehlt) |
 
 Beide Wege öffnen keinen Port am Router und verbergen die Heim-IP; der Pi baut
 die Verbindung selbst nach außen auf. Schutz des Empfängers in beiden Fällen
 über den geheimen Token im Pfad.
 
-Entschieden: **Cloudflare Tunnel** für den Dauerbetrieb. Tailscale Funnel
-bleibt Ausweichweg, falls die Domain auf sich warten lässt; ein späterer
-Umzug heißt im Portal nur die Adresse ändern.
+Entschieden (04.12.2026): **Tailscale Funnel**. Gründe: keine Kosten, keine
+Domain nötig, läuft auf hal bereits, sofort startklar. Risiken und Gegenmittel:
 
-## Domain beschaffen
+- **Bandbreite:** Grenze unbekannt. Tesla allein (ca. 250 MB/Tag) ist klein.
+  Beim stufenweisen Umstellen Durchsatz und Herzschlag-Lücken beobachten.
+  Wird Funnel zum Engpass, auf Cloudflare Tunnel umziehen (Domain nötig);
+  im Portal ändert sich dann nur die Adresse.
+- **Kein DDoS-Schutz und kein Rate-Limit:** Der Empfänger antwortet bei
+  falschem Token mit 404, ohne den Body zu lesen, und begrenzt die Body-Größe.
+  Token lang und zufällig halten, nie veröffentlichen.
+- **Öffentlicher Name:** Der Tailnet-Name ist über Funnel ohnehin öffentlich.
+  Er gehört nicht ins Repository (Doku nutzt Platzhalter).
 
-- Über Cloudflare Registrar (Dashboard → Domain Registration): Einkaufspreis,
-  z. B. `.com` ca. 10–11 $ im Jahr. Cloudflare verkauft (Stand Kenntnis)
-  keine `.de`.
-- `.de` bei einem anderen Anbieter (z. B. INWX, Netcup, ca. 5 € im Jahr),
-  dann im kostenlosen Cloudflare-Konto als Zone anlegen und die zwei
-  Cloudflare-Nameserver beim Anbieter eintragen.
-- Ein Tunnel unter `trycloudflare.com` ist ungeeignet, weil sich die Adresse
-  bei jedem Neustart ändert.
+## Wie Funnel und Empfänger zusammenspielen
+
+- `afir-receiver` lauscht zusätzlich auf `127.0.0.1:8080` des Hosts (nur
+  lokal, nicht im LAN), damit `tailscaled` ihn erreicht.
+- Funnel leitet nur den Pfad `/push` weiter, andere Pfade auf demselben
+  Funnel bleiben unberührt:
+  `tailscale funnel --bg --set-path /push http://127.0.0.1:8080/push`
+- Adresse im Portal:
+  `https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>/<subscription_id>`
+- `/health` wird nicht öffentlich freigegeben.
 
 ## Reihenfolge
 
-1. Domain beschaffen, auf hal `cloudflared tunnel login` (Felix).
-2. Dienst `cloudflared` in Compose und Tunnel-Abschnitt im RUNBOOK (Issue
-   aus #95 heraus).
-3. Token erzeugen, `afir-receiver` starten, von außen mit einem Fixture-Paket
-   testen (Quittung, Zeile in den Rohdaten).
-4. Tesla im Portal auf Push umstellen, in `subscriptions.json` `"mode": "push"`.
-5. Einen Tag messen: Pakete pro Minute, einzeln oder gebündelt, Snapshot nach
-   dem Umstellen, Platz pro Tag, Herzschlag-Lücken.
-6. Danach Monta, dann die übrigen dynamischen Abos in Gruppen umstellen, je
-   nach Platz auf der microSD bzw. nach dem Umzug auf die SSD (#62).
+1. Compose: Host-Port `127.0.0.1:8080` für `afir-receiver`, RUNBOOK-Abschnitt
+   für Funnel (#147).
+2. Token erzeugen, `afir-receiver` starten, Funnel-Pfad `/push` setzen, von
+   außen mit einem Fixture-Paket testen (Quittung, Zeile in den Rohdaten).
+3. Tesla im Portal auf Push umstellen, in `subscriptions.json` `"mode": "push"`.
+4. Einen Tag messen: Pakete pro Minute, einzeln oder gebündelt, Snapshot nach
+   dem Umstellen, Platz pro Tag, Herzschlag-Lücken, Funnel-Durchsatz.
+5. Danach Monta, dann die übrigen dynamischen Abos in Gruppen umstellen, je
+   nach Platz auf der microSD bzw. nach dem Umzug auf die SSD (#62) und nach
+   dem beobachteten Funnel-Durchsatz.

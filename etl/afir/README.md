@@ -193,7 +193,7 @@ Die Zeile wird mit einem einzigen `write` angehängt, danach folgen `flush` und 
 
 Der Push-Empfänger ist der Standardweg für dynamische Abos mit vielen Deltas (z. B. Tesla mit ~1,8 Paketen/s); der Pull-Collector bleibt für statische Abos und als Ausweichweg. Einstiegspunkt: `python -m etl.afir.receiver.app` (Optionen `--data-dir`, `--host`, `--port`).
 
-**Technikwahl (`http.server.ThreadingHTTPServer` statt `starlette`/`uvicorn`):** Der Dienst läuft hinter dem Cloudflare-Tunnel (#95) ausschließlich im internen Docker-Netz und bedient nur zwei Endpunkte (`POST /push/...` und `GET /health`). TLS, HTTP/2 und Schutz an der Außenkante übernimmt Cloudflare. `ThreadingHTTPServer` aus der Python-Standardbibliothek vermeidet zusätzliche Laufzeitabhängigkeiten im Container-Image, verarbeitet parallele Push-Anfragen in Threads, begrenzt Körpergrößen und Socket-Timeouts direkt und beendet sich auf `SIGTERM`/`SIGINT` sauber.
+**Technikwahl (`http.server.ThreadingHTTPServer` statt `starlette`/`uvicorn`):** Der Dienst läuft hinter Tailscale Funnel (#95), ist auf dem Host nur über `127.0.0.1` erreichbar und bedient nur zwei Endpunkte (`POST /push/...` und `GET /health`). TLS übernimmt `tailscaled` auf dem Host; Funnel gibt nur den Pfad `/push` öffentlich frei. `ThreadingHTTPServer` aus der Python-Standardbibliothek vermeidet zusätzliche Laufzeitabhängigkeiten im Container-Image, verarbeitet parallele Push-Anfragen in Threads, begrenzt Körpergrößen und Socket-Timeouts direkt und beendet sich auf `SIGTERM`/`SIGINT` sauber.
 
 | Variable | Standard | Bedeutung |
 |---|---|---|
