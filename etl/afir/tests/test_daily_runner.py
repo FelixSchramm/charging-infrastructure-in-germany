@@ -120,6 +120,7 @@ def mock_storage(monkeypatch: pytest.MonkeyPatch) -> None:
     :param monkeypatch: fixture for temporary environment and disk-usage changes
     """
     monkeypatch.delenv("AFIR_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("AFIR_DAILY_MIN_FREE_GB", raising=False)
     monkeypatch.delenv("AFIR_EVENTS_RETENTION_DAYS", raising=False)
     monkeypatch.setattr(
         shutil, "disk_usage", lambda _path: SimpleNamespace(free=50 * BYTES_PER_GB)
@@ -159,7 +160,7 @@ def test_three_missing_days_are_built_in_order_with_one_upload(rec: Recorder) ->
     assert len(rec.cleanups) == 1
 
 
-@pytest.mark.parametrize(("setting", "threshold"), [(None, 10), ("20.5", 20.5)])
+@pytest.mark.parametrize(("setting", "threshold"), [(None, 5), ("2.5", 2.5)])
 def test_disk_check_pauses_catch_up_and_retries(
     rec: Recorder,
     monkeypatch: pytest.MonkeyPatch,
@@ -169,7 +170,9 @@ def test_disk_check_pauses_catch_up_and_retries(
 ) -> None:
     """Each day checks free space, and the next run retries the deferred day."""
     if setting is not None:
-        monkeypatch.setenv("AFIR_MIN_FREE_GB", setting)
+        monkeypatch.setenv("AFIR_DAILY_MIN_FREE_GB", setting)
+    # The collector threshold must not affect the daily runner.
+    monkeypatch.setenv("AFIR_MIN_FREE_GB", "20")
     first = YESTERDAY - timedelta(days=2)
     _write_marker(rec.data_dir, first - timedelta(days=1))
     disk_usage = Mock(
@@ -186,6 +189,7 @@ def test_disk_check_pauses_catch_up_and_retries(
     assert rec.publishes == [rec.data_dir / "serving"]
     assert rec.cleanups == [rec.data_dir]
     assert "Low disk space" in caplog.text
+    assert "below AFIR_DAILY_MIN_FREE_GB" in caplog.text
     assert f"deferring build of {first + timedelta(days=1)}" in caplog.text
 
     assert rec.run() == [first + timedelta(days=1), YESTERDAY]
@@ -431,6 +435,10 @@ def test_loop_uses_stop_event_wait_by_default() -> None:
         ("AFIR_EVENTS_RETENTION_DAYS", "-3"),
         ("AFIR_EVENTS_RETENTION_DAYS", "1.5"),
         ("AFIR_MIN_FREE_GB", "nan"),
+        ("AFIR_DAILY_MIN_FREE_GB", "0"),
+        ("AFIR_DAILY_MIN_FREE_GB", "-1"),
+        ("AFIR_DAILY_MIN_FREE_GB", "abc"),
+        ("AFIR_DAILY_MIN_FREE_GB", "inf"),
     ],
 )
 def test_main_rejects_invalid_storage_settings(
@@ -482,3 +490,45 @@ def test_main_checks_district_shapefile_and_runs_loop(
         for _, level, message in caplog.record_tuples
     )
     assert warned == (shapefile_type != "file")
+
+
+@pytest.mark.parametrize(
+    ("collector", "daily", "warns"),
+    [
+        (None, None, False),
+        ("20", "5", False),
+        ("20", "20", True),
+        ("10", "12.5", True),
+        (None, "10", True),
+    ],
+)
+def test_main_warns_when_daily_threshold_is_not_below_collector(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    collector: str | None,
+    daily: str | None,
+    warns: bool,
+) -> None:
+    """A daily threshold at or above the collector threshold warns but still runs."""
+    for variable, value in (
+        ("AFIR_MIN_FREE_GB", collector),
+        ("AFIR_DAILY_MIN_FREE_GB", daily),
+    ):
+        if value is not None:
+            monkeypatch.setenv(variable, value)
+    monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
+    seen: list[Path] = []
+    monkeypatch.setattr(
+        daily_runner, "run_loop", lambda data_dir, **_kwargs: seen.append(data_dir)
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert main(["--data-dir", str(tmp_path)]) == 0
+
+    assert seen == [tmp_path]
+    warned = any(
+        level == logging.WARNING and "AFIR_DAILY_MIN_FREE_GB" in message
+        for _, level, message in caplog.record_tuples
+    )
+    assert warned == warns

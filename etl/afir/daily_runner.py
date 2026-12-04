@@ -10,8 +10,9 @@ Runs until it receives ``SIGTERM`` or ``SIGINT``. At start and then every day at
 03:30 ``Europe/Berlin`` it does three things in order:
 
 1. Build every ``Europe/Berlin`` day from ``state/last_built_day`` + 1 up to
-   yesterday with :func:`etl.afir.build_day.build_day`, oldest first. Low or
-   unknown disk space and build errors stop catch-up for this run.
+   yesterday with :func:`etl.afir.build_day.build_day`, oldest first. Free
+   space below ``AFIR_DAILY_MIN_FREE_GB``, unknown disk space and build errors
+   stop catch-up for this run.
 2. Upload the serving files to R2 once with
    :func:`etl.afir.publish.publish_serving`. A failed upload never stops the
    service and never touches ``state/last_built_day``; the next run retries it.
@@ -29,7 +30,12 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from etl.afir.build_day import build_day
-from etl.afir.collector.config import DEFAULT_DATA_DIR, ConfigError, resolve_min_free_gb
+from etl.afir.collector.config import (
+    DEFAULT_DATA_DIR,
+    ConfigError,
+    resolve_daily_min_free_gb,
+    resolve_min_free_gb,
+)
 from etl.afir.collector.main import (
     _install_signal_handlers,
     _restore_signal_handlers,
@@ -130,10 +136,15 @@ def run_once(
     base = Path(data_dir)
     today = current.astimezone(BERLIN_TZ).date()
     yesterday = today - timedelta(days=1)
-    min_free_gb = resolve_min_free_gb()
+    min_free_gb = resolve_daily_min_free_gb()
     built: list[date] = []
     for day in _days_to_build(base, yesterday):
-        if low_disk_error(base, min_free_gb, skipped=f"deferring build of {day}"):
+        if low_disk_error(
+            base,
+            min_free_gb,
+            skipped=f"deferring build of {day}",
+            setting="AFIR_DAILY_MIN_FREE_GB",
+        ):
             break
         try:
             build_fn(day, base)
@@ -235,12 +246,22 @@ def main(
     )
     try:
         # Reject invalid storage settings at startup.
-        resolve_min_free_gb()
+        collector_min_free_gb = resolve_min_free_gb()
+        daily_min_free_gb = resolve_daily_min_free_gb()
         resolve_retention_days()
         resolve_events_retention_days()
     except ConfigError as exc:
         logger.error("Invalid configuration: %s", exc)
         return 2
+    if daily_min_free_gb >= collector_min_free_gb:
+        # Retention only frees built days, so both services would stop for good.
+        logger.warning(
+            "AFIR_DAILY_MIN_FREE_GB (%g GiB) is not below AFIR_MIN_FREE_GB (%g GiB); "
+            "on low disk space the daily runner stops together with the collector "
+            "and raw retention cannot free space",
+            daily_min_free_gb,
+            collector_min_free_gb,
+        )
 
     logger.info("AFIR daily runner started (data_dir=%s)", data_dir)
     shapefile = bnetza_update.SHAPEFILE

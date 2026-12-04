@@ -14,6 +14,7 @@ from etl.afir.collector.config import (
     Subscription,
     load_config,
     load_subscriptions,
+    resolve_daily_min_free_gb,
 )
 
 EXAMPLE_FILE = (
@@ -351,3 +352,33 @@ def test_config_invalid_min_free_gb(value: str) -> None:
     """
     with pytest.raises(ConfigError, match="AFIR_MIN_FREE_GB"):
         load_config({"AFIR_MIN_FREE_GB": value})
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, 5.0),
+        ({"AFIR_DAILY_MIN_FREE_GB": " "}, 5.0),
+        ({"AFIR_DAILY_MIN_FREE_GB": "2.5"}, 2.5),
+        ({"AFIR_MIN_FREE_GB": "20"}, 5.0),
+    ],
+)
+def test_resolve_daily_min_free_gb(env: dict[str, str], expected: float) -> None:
+    """Verify ``AFIR_DAILY_MIN_FREE_GB`` defaults to 5 GiB, apart from the collector.
+
+    :param env: environment mapping
+    :param expected: resolved threshold in GiB
+    :return: None
+    """
+    assert resolve_daily_min_free_gb(env) == expected
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-3", "nan", "inf"])
+def test_resolve_daily_min_free_gb_invalid(value: str) -> None:
+    """Verify invalid ``AFIR_DAILY_MIN_FREE_GB`` values raise ``ConfigError``.
+
+    :param value: invalid threshold value
+    :return: None
+    """
+    with pytest.raises(ConfigError, match="AFIR_DAILY_MIN_FREE_GB"):
+        resolve_daily_min_free_gb({"AFIR_DAILY_MIN_FREE_GB": value})

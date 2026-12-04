@@ -214,8 +214,14 @@ def _disk_usage_target(path: Path) -> Path:
     return candidate
 
 
-def low_disk_error(data_dir: Path, min_free_gb: float, *, skipped: str) -> str | None:
-    """Check whether free space on ``data_dir`` is below ``AFIR_MIN_FREE_GB``.
+def low_disk_error(
+    data_dir: Path,
+    min_free_gb: float,
+    *,
+    skipped: str,
+    setting: str = "AFIR_MIN_FREE_GB",
+) -> str | None:
+    """Check whether free space on ``data_dir`` is below ``min_free_gb``.
 
     Logs a clear warning whenever free space is below the configured threshold
     (or cannot be determined) so operators spot storage pressure on every cycle.
@@ -223,6 +229,7 @@ def low_disk_error(data_dir: Path, min_free_gb: float, *, skipped: str) -> str |
     :param data_dir: configured data directory
     :param min_free_gb: minimum free space in GiB
     :param skipped: description of the action being skipped for the warning
+    :param setting: name of the threshold variable shown in the warning
     :return: short error string when space is too low or unknown, otherwise ``None``
     """
     try:
@@ -242,9 +249,10 @@ def low_disk_error(data_dir: Path, min_free_gb: float, *, skipped: str) -> str |
 
     free_gb = free_bytes / BYTES_PER_GB
     logger.warning(
-        "Low disk space on %s: %.2f GiB free, below AFIR_MIN_FREE_GB (%.2f GiB); %s",
+        "Low disk space on %s: %.2f GiB free, below %s (%.2f GiB); %s",
         data_dir,
         free_gb,
+        setting,
         min_free_gb,
         skipped,
     )
