@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 133
-current_pr: null
+current_pr: 138
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -51,16 +51,48 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- None — ready to start issue **#133**.
+- Issue **#133** implemented in PR **#138** on branch
+  `issue-133-evse-id-without-type` (head `67fc255`).
+  - `parse_static` falls back to `externalIdentifier` entries without
+    `typeOfIdentifier` matching ISO 15118 / eMI3
+    (`^[A-Z]{2}\*?[A-Z0-9]{3}\*?E[A-Z0-9*]{1,31}$`, case-insensitive),
+    rejecting entries with any other set `typeOfIdentifier`.
+  - Added `normalize_evse_id()` (normal form `CC*OOO*E<rest>`, uppercase),
+    `evse_id_source` in `POINT_COLUMNS` / `SITES_SCHEMA` (with backfill for
+    pre-#133 `afir_sites` snapshots in `build_day`), and star-insensitive
+    EVSE matching in `sites.py`.
+  - Added `evse_id_fallback_pct` to `QUALITY_SCHEMA` and `build_quality()`
+    in `etl/afir/quality.py`.
+  - Added synthetic fixture `etl/afir/tests/fixtures/stat_gls_like.json`,
+    unit/end-to-end tests, and updated `etl/afir/README.md`,
+    `etl/afir/tests/fixtures/README.md`, and `04_documents/data-model.md`.
+  - Verification: 616 tests (`uv run pytest`), `uv run ruff check .`, and
+    `uv run black --check etl/afir/` all passed on `67fc255`.
+  [PR #138](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/138)
 
 ## Next step
 
-- `WORKER`: Implement issue **#133** (`fix(afir): EVSE-ID ohne typeOfIdentifier erkennen (GLS Mobility)`) on a feature branch from `agents/afir` and open a non-draft PR against `agents/afir`.
+- `REVIEWER`: Review PR **#138** for issue **#133** against `agents/afir`,
+  merge if approved, close issue **#133**, and hand over issue **#134** to
+  `WORKER`.
+  [PR #138](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/138) ·
   [Issue #133](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/133)
 
 ## Open questions / decisions taken
 
-- None.
+- **EVSE-ID normal form (#133):** Chosen canonical eMI3 form
+  `CC*OOO*E<rest>` (uppercase, inserting `*` after country code and
+  3-character operator ID while preserving any `*` inside `<rest>`, e.g.
+  `DEXXXE0000001` -> `DE*XXX*E0000001`, `DE*SYA*E1001*1` unchanged) so
+  existing `afir_sites`, `afir_daily`, and `afir_state` partitions on `hal`
+  stay backwards-compatible. Point-level BNetzA matching in `sites.py`
+  compares EVSE-IDs with `*` stripped so internal `*` differences also
+  match.
+- **`evse_id_fallback_pct` scope (#133):** Counts the share (0–100%) of
+  resolved EVSE-IDs per dynamic offer originating from the untyped
+  `externalIdentifier` fallback (`evse_id_source == "untyped_external_id"`),
+  excluding pre-existing `idG` matches (Tesla/EnBW); returns `None` when no
+  EVSE-IDs or provenance metadata are present.
 
 ## Known pitfalls
 
