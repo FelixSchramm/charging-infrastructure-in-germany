@@ -10,6 +10,11 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
+from etl.afir.parser.parse_static import (
+    EVSE_ID_SOURCE_EXPLICIT,
+    EVSE_ID_SOURCE_FALLBACK,
+    EVSE_ID_SOURCE_IDG,
+)
 from etl.afir.quality import (
     QUALITY_SCHEMA,
     WORST_OFFER_COUNT,
@@ -196,6 +201,7 @@ def test_build_quality_row_values():
     assert row["points_without_price"] == 1
     assert row["status_without_master"] == 2
     assert row["points_without_evse_id"] == 1
+    assert pd.isna(row["evse_id_fallback_pct"])
     assert row["station_id_bnetza_pct"] == pytest.approx(100.0 / 3)
     assert row["event_count"] == 12
     assert row["planned_points"] == 2
@@ -374,6 +380,51 @@ def test_log_worst_offers_names_the_lowest_coverage_first(
         "dyn-o2=10.00% (evse=1), dyn-o3=55.50% (evse=1), "
         "dyn-o4=70.00% (evse=1), dyn-o1=90.00% (evse=1)"
     ]
+
+
+def test_build_quality_evse_id_fallback_pct():
+    """Fallback share counts only untyped externalIdentifier EVSE-IDs."""
+    sites = pd.DataFrame(
+        [
+            ("stat-gls", "p1", "DE*SYG*E1", EVSE_ID_SOURCE_FALLBACK, None),
+            ("stat-gls", "p2", "DE*SYG*E2", EVSE_ID_SOURCE_FALLBACK, None),
+            ("stat-gls", "p3", "DE*SYG*E3", EVSE_ID_SOURCE_EXPLICIT, None),
+            ("stat-gls", "p4", "DE*SYG*E4", EVSE_ID_SOURCE_IDG, None),
+            ("stat-gls", "p5", None, None, None),
+            ("stat-std", "s1", "DE*SYA*E1", EVSE_ID_SOURCE_EXPLICIT, None),
+            ("stat-old", "o1", "DE*OLD*E1", None, None),
+        ],
+        columns=[
+            "offer_id",
+            "refill_point_idg",
+            "evse_id",
+            "evse_id_source",
+            "match_method",
+        ],
+    )
+    state = _state(
+        {
+            "dyn-gls": ["p1", "p2", "p3", "p4", "p5"],
+            "dyn-std": ["s1"],
+            "dyn-old": ["o1"],
+        }
+    )
+
+    quality = build_quality(
+        DAY,
+        {"dyn-gls": _facts(), "dyn-std": _facts(), "dyn-old": _facts()},
+        _daily([]),
+        state,
+        sites,
+        [],
+    ).set_index("offer_id")
+
+    # 2 of 4 resolved EVSE-IDs came from untyped externalIdentifier (not idg).
+    assert quality.loc["dyn-gls", "points_without_evse_id"] == 1
+    assert quality.loc["dyn-gls", "evse_id_fallback_pct"] == pytest.approx(50.0)
+    assert quality.loc["dyn-std", "evse_id_fallback_pct"] == pytest.approx(0.0)
+    # Pre-#133 snapshot rows without evse_id_source produce NaN, not 0%.
+    assert pd.isna(quality.loc["dyn-old", "evse_id_fallback_pct"])
 
 
 def test_log_worst_offers_is_silent_without_offers(caplog: pytest.LogCaptureFixture):

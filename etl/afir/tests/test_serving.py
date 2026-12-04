@@ -120,6 +120,7 @@ def _site_row(
         "refill_point_idg": refill_point_idg or evse_id or "anon-point",
         "refill_point_version": "1",
         "evse_id": evse_id,
+        "evse_id_source": None,
         "station_id_bnetza": None,
         "operator_id": operator_id,
         "latitude": 52.52,

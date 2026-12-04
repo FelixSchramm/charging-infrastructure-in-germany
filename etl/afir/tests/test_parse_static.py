@@ -17,9 +17,13 @@ from etl.afir.collector.client import FetchResult
 from etl.afir.collector.config import Subscription
 from etl.afir.collector.raw import append_raw, iter_raw
 from etl.afir.parser.parse_static import (
+    EVSE_ID_SOURCE_EXPLICIT,
+    EVSE_ID_SOURCE_FALLBACK,
+    EVSE_ID_SOURCE_IDG,
     POINT_COLUMNS,
     TARIFF_COLUMNS,
     load_payload,
+    normalize_evse_id,
     parse_static,
 )
 
@@ -715,3 +719,169 @@ def test_zero_kwh_with_unpriced_net_minute_not_marked_free(caplog):
     assert row["price_kwh"] == 0.0
     assert pd.isna(row["price_minute"])
     assert row["price_minute_raw"] == pytest.approx(0.20)
+
+
+# ---------------------------------------------------------------------------
+# Fixture: stat_gls_like.json & EVSE-ID fallback / normalization (#133)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("DEXXXE0000001", "DE*XXX*E0000001"),
+        ("DE*XXX*E0000001", "DE*XXX*E0000001"),
+        ("dexxxe0000001", "DE*XXX*E0000001"),
+        ("de*xxx*e0000001", "DE*XXX*E0000001"),
+        ("DE*XXXE0000001", "DE*XXX*E0000001"),
+        ("DEXXX*E0000001", "DE*XXX*E0000001"),
+        ("  de*sya*e1001*1  ", "DE*SYA*E1001*1"),
+        ("DE*SYE*E915110*1", "DE*SYE*E915110*1"),
+        ("DE*SYT*E0P16X1", "DE*SYT*E0P16X1"),
+        ("DE*1A2*E" + "9" * 31, "DE*1A2*E" + "9" * 31),
+        ("NON-STANDARD-ID", "NON-STANDARD-ID"),
+        ("", None),
+        ("   ", None),
+        (None, None),
+    ],
+)
+def test_normalize_evse_id(raw, expected):
+    """Normalize eMI3 EVSE-IDs with or without ``*`` to uppercase ``CC*OOO*E<rest>``.
+
+    :param raw: input identifier string or ``None``
+    :param expected: expected normalized value
+    :return: None
+    """
+    assert normalize_evse_id(raw) == expected
+
+
+def test_parse_static_gls_like_fixture():
+    """Parse ``stat_gls_like.json``: untyped EVSE-IDs, normalization, and rejections.
+
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "stat_gls_like.json")
+    points_df, tariffs_df = parse_static(doc, offer_id="offer-gls")
+
+    assert list(points_df.columns) == POINT_COLUMNS
+    assert len(points_df) == 5
+    assert points_df["station_id_bnetza"].isna().all()
+    assert len(tariffs_df) == 3
+
+    by_id = points_df.set_index("refill_point_idg")
+
+    # Point 1: untyped EVSE-ID without '*' -> normalized with '*' and marked as fallback
+    p1 = by_id.loc["d3000000-0000-4000-8000-000000000001"]
+    assert p1["evse_id"] == "DE*SYG*E0000001"
+    assert p1["evse_id_source"] == EVSE_ID_SOURCE_FALLBACK
+
+    # Point 2: untyped lowercase EVSE-ID with '*' -> uppercased and marked as fallback
+    p2 = by_id.loc["d3000000-0000-4000-8000-000000000002"]
+    assert p2["evse_id"] == "DE*SYG*E0000002"
+    assert p2["evse_id_source"] == EVSE_ID_SOURCE_FALLBACK
+
+    # Point 3: explicit typeOfIdentifier == evseId
+    p3 = by_id.loc["d3000000-0000-4000-8000-000000000003"]
+    assert p3["evse_id"] == "DE*SYG*E0000003"
+    assert p3["evse_id_source"] == EVSE_ID_SOURCE_EXPLICIT
+
+    # Point 4: untyped but invalid format -> rejected
+    p4 = by_id.loc["d3000000-0000-4000-8000-000000000004"]
+    assert p4["evse_id"] is None
+    assert p4["evse_id_source"] is None
+
+    # Point 5: valid EVSE-ID string, but set to another typeOfIdentifier -> rejected
+    p5 = by_id.loc["d3000000-0000-4000-8000-000000000005"]
+    assert p5["evse_id"] is None
+    assert p5["evse_id_source"] is None
+
+
+def test_evse_id_source_for_existing_fixtures():
+    """Verify ``evse_id_source`` across profile, Tesla-like, and EnBW-like fixtures.
+
+    :return: None
+    """
+    small_points, _ = parse_static(
+        load_payload(FIXTURES / "stat_small.json"), offer_id="offer-small"
+    )
+    assert small_points["evse_id_source"].tolist() == [
+        EVSE_ID_SOURCE_EXPLICIT,
+        EVSE_ID_SOURCE_EXPLICIT,
+        None,
+        EVSE_ID_SOURCE_EXPLICIT,
+    ]
+
+    tesla_points, _ = parse_static(
+        load_payload(FIXTURES / "stat_tesla_like.json"), offer_id="offer-tesla"
+    )
+    assert tesla_points["evse_id_source"].tolist() == [EVSE_ID_SOURCE_IDG] * 3
+
+    enbw_points, _ = parse_static(
+        load_payload(FIXTURES / "stat_enbw_like.json"), offer_id="offer-enbw"
+    )
+    assert enbw_points["evse_id_source"].tolist() == [EVSE_ID_SOURCE_IDG] * 2
+
+
+def test_evse_id_explicit_beats_untyped_and_rejects_other_types_and_bad_lengths():
+    """Explicit ``evseId`` wins over untyped; other types and bad lengths are ignored.
+
+    :return: None
+    """
+    # Explicit evseId listed after an untyped candidate still wins and normalizes.
+    point_explicit = {
+        "idG": "u1",
+        "externalIdentifier": [
+            {"identifier": "DESYGE0000001"},
+            {
+                "identifier": "desyge0009999",
+                "typeOfIdentifier": {
+                    "value": "extendedG",
+                    "extendedValueG": "evseId",
+                },
+            },
+        ],
+    }
+    df_exp, _ = parse_static(_wrap_point(point_explicit), offer_id="o1")
+    assert df_exp.iloc[0]["evse_id"] == "DE*SYG*E0009999"
+    assert df_exp.iloc[0]["evse_id_source"] == EVSE_ID_SOURCE_EXPLICIT
+
+    # Invalid untyped and other-typed entries are skipped until a valid untyped entry.
+    point_skip = {
+        "idG": "u2",
+        "externalIdentifier": [
+            {"identifier": "123456"},
+            {
+                "identifier": "DESYGE0000001",
+                "typeOfIdentifier": {"value": "otherType"},
+            },
+            {
+                "identifier": "DESYGE0000002",
+                "typeOfIdentifier": {"value": "extendedG"},
+            },
+            {
+                "identifier": "DESYGE0000003",
+                "typeOfIdentifier": "plainType",
+            },
+            {"identifier": "DESYGE0000004", "typeOfIdentifier": None},
+        ],
+    }
+    df_skip, _ = parse_static(_wrap_point(point_skip), offer_id="o1")
+    assert df_skip.iloc[0]["evse_id"] == "DE*SYG*E0000004"
+    assert df_skip.iloc[0]["evse_id_source"] == EVSE_ID_SOURCE_FALLBACK
+
+    # Boundary lengths: 1 char after E is valid, 0 chars or 32 chars are invalid.
+    for candidate, expected in [
+        ("DEXXXE1", "DE*XXX*E1"),
+        ("DEXXXE" + "A" * 31, "DE*XXX*E" + "A" * 31),
+        ("DEXXXE", None),
+        ("DEXXXE" + "A" * 32, None),
+        ("DEXXXA12345", None),
+        ("12XXXE12345", None),
+    ]:
+        df_len, _ = parse_static(
+            _wrap_point(
+                {"idG": "u3", "externalIdentifier": [{"identifier": candidate}]}
+            ),
+            offer_id="o1",
+        )
+        assert df_len.iloc[0]["evse_id"] == expected

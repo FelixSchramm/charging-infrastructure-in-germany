@@ -127,7 +127,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `snapshot_date=YYYY-MM-DD` |
 | Location | `curated/afir_sites/` on hal |
 | Size | TODO: measure (#92) |
-| Notes | Maps the internal charging point UUID (`refill_point_idg`) to the `evse_id` and the BNetzA station id (`stationIdBNetzA`, or the numeric `operatorIdBNetzA` on the station object). Without it the dynamic data cannot be evaluated: deltas only reference the UUID. Columns: the 15 parser columns (`offer_id`, `table_idg`, `site_idg`, `station_idg`, `refill_point_idg`, `refill_point_version`, `evse_id`, `station_id_bnetza`, `operator_id`, `latitude`, `longitude`, `postcode`, `max_power_kw`, `connector_types`, `last_updated`) plus the enrichment from #86: `ags`, `kreis`, `bundesland` (spatial join with VG250) and `bnetza_ladestation_id`, `bnetza_ladepunkt_id`, `match_method` (`station_id`, `coords`, `none`), `match_distance_m` (link to the BNetzA register; empty while the register is not readable on hal). |
+| Notes | Maps the internal charging point UUID (`refill_point_idg`) to the normalized `evse_id` (`CC*OOO*E<rest>`, uppercase, with `evse_id_source` tracking `evse_id`, `untyped_external_id`, or `idg`) and the BNetzA station id (`stationIdBNetzA`, or the numeric `operatorIdBNetzA` on the station object). Without it the dynamic data cannot be evaluated: deltas only reference the UUID. Columns: the 16 parser columns (`offer_id`, `table_idg`, `site_idg`, `station_idg`, `refill_point_idg`, `refill_point_version`, `evse_id`, `evse_id_source`, `station_id_bnetza`, `operator_id`, `latitude`, `longitude`, `postcode`, `max_power_kw`, `connector_types`, `last_updated`) plus the enrichment from #86: `ags`, `kreis`, `bundesland` (spatial join with VG250) and `bnetza_ladestation_id`, `bnetza_ladepunkt_id`, `match_method` (`station_id`, `coords`, `none`), `match_distance_m` (link to the BNetzA register; empty while the register is not readable on hal). |
 
 #### `afir_quality` — data quality per offer and day
 
@@ -139,7 +139,7 @@ for all daily AFIR values is **Europe/Berlin**; timestamps inside the files stay
 | Partitioning | `date=YYYY-MM-DD` (Berlin day) |
 | Location | `curated/afir_quality/` on hal, **not uploaded to R2** |
 | Size | TODO: measure (#92) |
-| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `snapshots_without_container`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
+| Notes | One row per dynamic offer (#89): `date`, `offer_id`, `evse_count`, `mean_coverage_pct`, `unknown_pct`, `event_count`, `points_without_price`, `status_without_master`, `points_without_evse_id`, `evse_id_fallback_pct`, `station_id_bnetza_pct`, `planned_points`, `removed_points`, `snapshot_count`, `delta_count`, `snapshots_without_container`, `limit_unavailable_pct`, `minutes_since_data`. Shows which operators deliver usable data; the five worst offers by coverage are also logged. |
 
 #### AFIR serving files in R2
 

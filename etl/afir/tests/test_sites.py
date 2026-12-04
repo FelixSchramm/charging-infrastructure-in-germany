@@ -47,6 +47,7 @@ def _make_sites_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
         "refill_point_idg": "rp-1",
         "refill_point_version": "1",
         "evse_id": None,
+        "evse_id_source": None,
         "station_id_bnetza": None,
         "operator_id": None,
         "latitude": float("nan"),
@@ -519,6 +520,46 @@ def test_match_bnetza_point_level_mixed_evse_and_count_mismatch():
     assert out.loc["rp-6", "bnetza_ladepunkt_id"] == "DE*EBW*E100*2#CCS"
     assert out.loc["rp-7", "bnetza_ladestation_id"] == "700004"
     assert pd.isna(out.loc["rp-7", "bnetza_ladepunkt_id"])
+
+
+def test_match_bnetza_point_level_matches_evse_ids_with_and_without_stars():
+    """Match EVSE-IDs regardless of optional ``*`` separators or letter case."""
+    sites = _make_sites_df(
+        [
+            {
+                "station_idg": "st-norm",
+                "refill_point_idg": "rp-1",
+                "evse_id": "DE*SYG*E0000001",
+                "station_id_bnetza": "700010",
+                "max_power_kw": 22.0,
+            },
+            {
+                "station_idg": "st-norm",
+                "refill_point_idg": "rp-2",
+                "evse_id": "DE*EBW*E100*1",
+                "station_id_bnetza": "700010",
+                "max_power_kw": 22.0,
+            },
+        ]
+    )
+    register = _make_register_df(
+        [
+            {
+                "ladestation_id": 700010,
+                "ladepunkt_id": "desyge0000001#Typ2",
+                "LadeleistungInKW": 22.0,
+            },
+            {
+                "ladestation_id": 700010,
+                "ladepunkt_id": "DEEBWE1001#Typ2",
+                "LadeleistungInKW": 22.0,
+            },
+        ]
+    )
+
+    out = match_bnetza(sites, register).set_index("refill_point_idg")
+    assert out.loc["rp-1", "bnetza_ladepunkt_id"] == "desyge0000001#Typ2"
+    assert out.loc["rp-2", "bnetza_ladepunkt_id"] == "DEEBWE1001#Typ2"
 
 
 def test_r2_unavailable_degrades_gracefully(

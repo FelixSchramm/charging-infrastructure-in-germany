@@ -23,6 +23,7 @@ import pyarrow as pa
 
 from etl.afir.coverage import _parse_run_at, day_bounds_utc
 from etl.afir.output import _as_date, _replace_partition
+from etl.afir.parser.parse_static import EVSE_ID_SOURCE_FALLBACK
 from etl.afir.status import STATUS_CLASSES
 
 __all__ = [
@@ -57,6 +58,7 @@ QUALITY_SCHEMA = pa.schema(
         pa.field("points_without_price", pa.int32(), nullable=False),
         pa.field("status_without_master", pa.int32(), nullable=False),
         pa.field("points_without_evse_id", pa.int32(), nullable=False),
+        pa.field("evse_id_fallback_pct", pa.float64()),
         pa.field("station_id_bnetza_pct", pa.float64()),
         pa.field("planned_points", pa.int32(), nullable=False),
         pa.field("removed_points", pa.int32(), nullable=False),
@@ -232,9 +234,12 @@ def build_quality(
       ``afir_daily`` rows of the offer.
     - ``status_without_master`` counts the points of the offer's end state
       without a master-data row, ``points_without_evse_id`` those with a row
-      but no EVSE-ID, and ``station_id_bnetza_pct`` the share of the matched
-      points whose ``station_id_bnetza`` was found in the BNetzA register
-      (``None`` without register or master data).
+      but no EVSE-ID, ``evse_id_fallback_pct`` the share of resolved EVSE-IDs
+      obtained from the untyped ``externalIdentifier`` fallback (``None``
+      without resolved EVSE-IDs or provenance metadata), and
+      ``station_id_bnetza_pct`` the share of the matched points whose
+      ``station_id_bnetza`` was found in the BNetzA register (``None`` without
+      register or master data).
     - ``event_count``, ``planned_points``, ``removed_points``,
       ``snapshot_count``, ``delta_count`` and ``snapshots_without_container``
       come from :func:`stream_facts`.
@@ -268,6 +273,14 @@ def build_quality(
         master = _master_rows(sites, offer_id, point_ids)
         matched = master["match_method"]
         station_hits = int((matched == "station_id").sum())
+        if "evse_id_source" in master.columns:
+            evse_sources = master.loc[
+                master["evse_id"].notna(), "evse_id_source"
+            ].dropna()
+            fallback_hits = int((evse_sources == EVSE_ID_SOURCE_FALLBACK).sum())
+            evse_id_fallback_pct = _percent(fallback_hits, len(evse_sources))
+        else:
+            evse_id_fallback_pct = None
 
         offer_feed = feed.get(offer_id, {})
         last_data = offer_feed.get("last_data")
@@ -283,6 +296,7 @@ def build_quality(
                 "points_without_price": int((~priced).sum()),
                 "status_without_master": point_ids.nunique() - len(master),
                 "points_without_evse_id": int(master["evse_id"].isna().sum()),
+                "evse_id_fallback_pct": evse_id_fallback_pct,
                 # An offline run leaves match_method empty: no register, no share.
                 "station_id_bnetza_pct": (
                     _percent(station_hits, len(master))
