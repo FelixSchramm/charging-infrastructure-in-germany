@@ -451,7 +451,7 @@ unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
 - Pi-hole lief vom 03.12. bis 04.12.2026 nicht (Portkonflikt 443 mit
   Tailscale, behoben). Das DNS-Override bleibt als Absicherung.
 - Noch offen: R2-Schreibzugang (`AFIR_R2_*`, Upload wird bis dahin
-  übersprungen) und Push über einen Cloudflare-Tunnel (#95). Entscheidung,
+  übersprungen) und Push über Tailscale Funnel (#95, #147). Entscheidung,
   Messwerte und Reihenfolge:
   [Push-Entscheidung](../docs/afir-push-entscheidung-2026-12-04.md).
 - Datenmenge am 04.12.2026 um 14 Uhr UTC: 144 MB im Datenverzeichnis nach
@@ -462,9 +462,10 @@ unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
 ## 4. Push-Empfänger (`afir-receiver`)
 
 Der Dienst `afir-receiver` nimmt dynamische Pakete entgegen, die die Mobilithek
-per HTTPS-Push über den Cloudflare-Tunnel (#95) schickt. Der Container ist nur
-im internen Docker-Netz unter `http://afir-receiver:8080` erreichbar und öffnet
-keinen Port auf dem Host.
+per HTTPS-Push über Tailscale Funnel (#95, Entscheidung in
+[`docs/afir-push-entscheidung-2026-12-04.md`](../docs/afir-push-entscheidung-2026-12-04.md)) schickt. Der Container ist im
+internen Docker-Netz unter `http://afir-receiver:8080` und auf dem Host nur
+unter `127.0.0.1:8080` (`AFIR_RECEIVER_HOST_PORT`) erreichbar, nicht im LAN.
 
 ### 1. Geheimen Token erzeugen
 
@@ -504,6 +505,38 @@ dort bewusst nicht):
 docker compose --env-file ~/docker/afir/secrets/.env logs -f afir-receiver
 ```
 
+### 2a. Pfad `/push` über Tailscale Funnel freigeben
+
+Funnel muss für das Gerät in der Tailscale-Adminkonsole erlaubt sein (ist auf
+`hal` der Fall). Nur den Pfad `/push` an den Empfänger weiterleiten
+(`--bg` läuft dauerhaft im Hintergrund weiter, auch nach einem Neustart;
+andere Pfade auf demselben Funnel bleiben unberührt):
+
+```bash
+tailscale funnel --bg --set-path /push http://127.0.0.1:8080/push
+tailscale funnel status
+```
+
+Von außen testen (z. B. vom Handy ohne WLAN oder per `curl` von einem anderen
+Rechner). Ein falscher Token muss 404 liefern:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<host>.<tailnet>.ts.net/push/falsch
+```
+
+Mit dem echten Token und einem Fixture-Paket muss die Antwort 200 mit
+`returnStatus` `ack` sein und eine Zeile in den Rohdaten landen
+(`--compressed` entpackt die gzip-Quittung):
+
+```bash
+curl -s --compressed -X POST -H 'Content-Type: application/json' \
+  --data-binary @etl/afir/tests/fixtures/<dynamisches-fixture>.json \
+  "https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>"
+```
+
+Freigabe wieder entfernen: `tailscale funnel --set-path /push off`.
+Den Tailnet-Namen und den Token nie ins Repository schreiben.
+
 ### 3. Adresse in der Mobilithek hinterlegen
 
 In `~/docker/afir/secrets/subscriptions.json` das jeweilige dynamische Abo mit
@@ -512,12 +545,12 @@ In `~/docker/afir/secrets/subscriptions.json` das jeweilige dynamische Abo mit
 Im Mobilithek-Portal beim Push-Abo als Zieladresse eintragen:
 
 ```text
-https://afir.<domain>/push/<AFIR_PUSH_TOKEN>/<subscription_id>
+https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>/<subscription_id>
 ```
 
 Die `<subscription_id>` am Ende des Pfads ordnet jedes Paket eindeutig dem
 passenden `offer_id` aus `subscriptions.json` zu. Alternativ funktioniert auch
-`https://afir.<domain>/push/<AFIR_PUSH_TOKEN>` (Zuordnung dann über
+`https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>` (Zuordnung dann über
 `tableReference` bzw. `publicationCreator.nationalIdentifier`, unbekannte
 Angebote landen verlustfrei unter `offer_id=unknown`).
 

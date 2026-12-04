@@ -42,9 +42,12 @@ services:
     restart: always
     init: true
     stop_grace_period: 30s
-    # Internal Docker network only; Cloudflare Tunnel (#95) forwards to http://afir-receiver:8080.
+    # Published on the host loopback only (not the LAN); Tailscale Funnel (#95)
+    # forwards the public path /push to http://127.0.0.1:${AFIR_RECEIVER_HOST_PORT}.
     expose:
       - "${AFIR_RECEIVER_PORT:-8080}"
+    ports:
+      - "127.0.0.1:${AFIR_RECEIVER_HOST_PORT:-8080}:${AFIR_RECEIVER_PORT:-8080}"
     environment:
       AFIR_DATA_DIR: ${AFIR_DATA_DIR:-/data}
       AFIR_SUBSCRIPTIONS_FILE: ${AFIR_SUBSCRIPTIONS_FILE:-/secrets/subscriptions.json}
