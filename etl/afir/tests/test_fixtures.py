@@ -46,10 +46,15 @@ def static_points(doc):
 def status_entries(doc):
     """Yield the status object of every charge point in a dynamic package.
 
-    :param doc: parsed dynamic DATEX II message container
+    :param doc: parsed dynamic DATEX II document (with or without
+        ``messageContainer``)
     :return: iterator of charge point status dicts
     """
-    payload = doc["messageContainer"]["payload"][0]
+    payload = (
+        doc["messageContainer"]["payload"][0]
+        if "messageContainer" in doc
+        else doc["payload"]
+    )
     publication = payload["aegiEnergyInfrastructureStatusPublication"]
     for site in publication["energyInfrastructureSiteStatus"]:
         for station in site["energyInfrastructureStationStatus"]:
@@ -304,3 +309,36 @@ def test_enbw_like_variant():
     assert {e["reference"]["idG"] for e in status_entries(delta)} == {
         p["idG"] for _, _, p in points
     }
+
+
+def test_gpjoule_like_variant():
+    """Verify GP JOULE-like dynamic fixture without ``messageContainer``.
+
+    :return: None
+    """
+    doc = load("dyn_gpjoule_like.json")
+    assert "messageContainer" not in doc
+    assert list(doc) == ["payload"]
+    payload = doc["payload"]
+    assert {
+        "modelBaseVersionG",
+        "profileNameG",
+        "profileVersionG",
+        "aegiEnergyInfrastructureStatusPublication",
+    } <= set(payload)
+
+    publication = payload["aegiEnergyInfrastructureStatusPublication"]
+    sites = publication["energyInfrastructureSiteStatus"]
+    assert len(sites) == 2
+    wrappers = [
+        w
+        for site in sites
+        for st in site["energyInfrastructureStationStatus"]
+        for w in st["refillPointStatus"]
+    ]
+    assert all(list(w) == ["aegiElectricChargingPointStatus"] for w in wrappers)
+
+    static_ids = [p["idG"] for _, _, p in static_points(load("stat_small.json"))]
+    entries = list(status_entries(doc))
+    assert len(entries) == 4
+    assert [e["reference"]["idG"] for e in entries] == static_ids

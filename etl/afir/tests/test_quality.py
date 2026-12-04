@@ -36,6 +36,7 @@ def _facts(**overrides: int) -> dict[str, int]:
         "removed_points": 0,
         "snapshot_count": 0,
         "delta_count": 0,
+        "snapshots_without_container": 0,
         **overrides,
     }
 
@@ -128,7 +129,9 @@ def test_stream_facts_counts_distinct_planned_and_removed_points():
         "removed_points": 1,
         "snapshot_count": 3,
         "delta_count": 7,
+        "snapshots_without_container": 0,
     }
+    assert stream_facts(events, carry_in, 3, 7, 2)["snapshots_without_container"] == 2
     assert stream_facts(events, None, 0, 0)["planned_points"] == 1
 
 
@@ -169,7 +172,14 @@ def test_build_quality_row_values():
 
     quality = build_quality(
         DAY,
-        {"dyn-a": _facts(event_count=12, planned_points=2, snapshot_count=4)},
+        {
+            "dyn-a": _facts(
+                event_count=12,
+                planned_points=2,
+                snapshot_count=4,
+                snapshots_without_container=2,
+            )
+        },
         daily,
         state,
         sites,
@@ -192,6 +202,7 @@ def test_build_quality_row_values():
     assert row["removed_points"] == 0
     assert row["snapshot_count"] == 4
     assert row["delta_count"] == 0
+    assert row["snapshots_without_container"] == 2
     assert row["limit_unavailable_pct"] == pytest.approx(50.0)
     # Last data at 09:00:30Z, the day ends at 23:00Z.
     assert row["minutes_since_data"] == 839
@@ -227,7 +238,10 @@ def test_build_quality_own_offer_beats_ambiguous_point_ids():
 def test_build_quality_offer_without_data_has_empty_metrics():
     """An offer without points, feed log or register has null shares, not zero."""
     sites = _sites([("stat-a", "p1", "E1", None)])
-    facts = {"dyn-c": _facts(), "dyn-d": _facts()}
+    # Legacy facts dicts without ``snapshots_without_container`` default to 0.
+    legacy_facts = _facts()
+    legacy_facts.pop("snapshots_without_container")
+    facts = {"dyn-c": legacy_facts, "dyn-d": _facts()}
 
     quality = build_quality(
         DAY,
@@ -249,6 +263,7 @@ def test_build_quality_offer_without_data_has_empty_metrics():
     empty, no_register = quality.iloc[0], quality.iloc[1]
     assert empty["offer_id"] == "dyn-c"
     assert empty["evse_count"] == 0
+    assert empty["snapshots_without_container"] == 0
     assert pd.isna(empty["mean_coverage_pct"])
     assert pd.isna(empty["unknown_pct"])
     assert pd.isna(empty["station_id_bnetza_pct"])

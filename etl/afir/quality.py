@@ -62,6 +62,7 @@ QUALITY_SCHEMA = pa.schema(
         pa.field("removed_points", pa.int32(), nullable=False),
         pa.field("snapshot_count", pa.int32(), nullable=False),
         pa.field("delta_count", pa.int32(), nullable=False),
+        pa.field("snapshots_without_container", pa.int32(), nullable=False),
         pa.field("limit_unavailable_pct", pa.float64()),
         pa.field("minutes_since_data", pa.int32()),
     ]
@@ -86,6 +87,7 @@ def stream_facts(
     carry_in: pd.DataFrame | None,
     snapshots: int,
     deltas: int,
+    snapshots_without_container: int = 0,
 ) -> dict[str, int]:
     """Collect the quality counts that only exist while one offer is streamed.
 
@@ -99,8 +101,10 @@ def stream_facts(
     :param carry_in: end state of the previous day for the offer, or ``None``
     :param snapshots: number of parsed snapshot packages of the offer
     :param deltas: number of parsed delta packages of the offer
+    :param snapshots_without_container: subset of ``snapshots`` parsed from
+        dynamic packages without a ``messageContainer``
     :return: ``event_count``, ``planned_points``, ``removed_points``,
-        ``snapshot_count`` and ``delta_count``
+        ``snapshot_count``, ``delta_count`` and ``snapshots_without_container``
     """
     frames = [events] if carry_in is None else [events, carry_in]
     return {
@@ -109,6 +113,7 @@ def stream_facts(
         "removed_points": _points_with_status(frames, "removed"),
         "snapshot_count": snapshots,
         "delta_count": deltas,
+        "snapshots_without_container": snapshots_without_container,
     }
 
 
@@ -231,7 +236,8 @@ def build_quality(
       points whose ``station_id_bnetza`` was found in the BNetzA register
       (``None`` without register or master data).
     - ``event_count``, ``planned_points``, ``removed_points``,
-      ``snapshot_count`` and ``delta_count`` come from :func:`stream_facts`.
+      ``snapshot_count``, ``delta_count`` and ``snapshots_without_container``
+      come from :func:`stream_facts`.
     - ``limit_unavailable_pct`` is the share of the day's collector runs that
       ended with ``limit`` or ``unavailable``, ``minutes_since_data`` the time
       from the last run (or push heartbeat) that stored packages to the end of
@@ -272,6 +278,7 @@ def build_quality(
                 "evse_count": len(offer_daily),
                 "mean_coverage_pct": None if pd.isna(coverage) else float(coverage),
                 "unknown_pct": _percent(minutes["unknown_min"], minutes.sum()),
+                "snapshots_without_container": 0,
                 **facts[offer_id],
                 "points_without_price": int((~priced).sum()),
                 "status_without_master": point_ids.nunique() - len(master),

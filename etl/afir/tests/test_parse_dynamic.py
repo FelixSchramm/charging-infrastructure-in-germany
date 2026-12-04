@@ -14,10 +14,22 @@ import pytest
 from etl.afir.collector.client import FetchResult
 from etl.afir.collector.config import Subscription
 from etl.afir.collector.raw import append_raw, iter_raw
+from etl.afir.parser import parse_dynamic as parse_dynamic_mod
 from etl.afir.parser.parse_dynamic import STATUS_COLUMNS, load_payload, parse_dynamic
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FETCHED_AT = datetime(2026, 12, 1, 0, 5, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _reset_without_container_log():
+    """Clear the containerless-package log cache around every test.
+
+    :return: None
+    """
+    parse_dynamic_mod._logged_without_container.clear()
+    yield
+    parse_dynamic_mod._logged_without_container.clear()
 
 
 def _wrap_status(
@@ -92,6 +104,7 @@ def test_parse_dynamic_snapshot_fixture(caplog):
     assert "evse_id" not in df.columns
     assert len(df) == 4
     assert info["exchange_kind"] == "snapshot"
+    assert info["without_message_container"] is False
     assert info["publication_time"] == pd.Timestamp("2026-11-30T22:30:00Z")
     assert info["table_references"] == ("a0000000-0000-4000-8000-000000000001",)
     assert "modelBaseVersionG=3" in caplog.text
@@ -389,6 +402,7 @@ def test_exchange_protocol_unknown_and_missing_warns(caplog):
     with caplog.at_level(logging.WARNING, logger="etl.afir.parser.parse_dynamic"):
         _, info = parse_dynamic(doc_unknown, offer_id="o1", fetched_at=FETCHED_AT)
     assert info["exchange_kind"] == "unknown"
+    assert info["without_message_container"] is False
     assert "codedExchangeProtocol='simpleCis'" in caplog.text
 
     caplog.clear()
@@ -401,7 +415,59 @@ def test_exchange_protocol_unknown_and_missing_warns(caplog):
             doc_missing, offer_id="o1", fetched_at=FETCHED_AT
         )
     assert info_missing["exchange_kind"] == "unknown"
+    assert info_missing["without_message_container"] is False
     assert "codedExchangeProtocol=None" in caplog.text
+
+
+def test_parse_dynamic_without_message_container_treated_as_snapshot(caplog):
+    """Treat status packages without ``messageContainer`` as snapshots (log once).
+
+    :param caplog: pytest log capture fixture
+    :return: None
+    """
+    doc = load_payload(FIXTURES / "dyn_gpjoule_like.json")
+    with caplog.at_level(logging.INFO, logger="etl.afir.parser.parse_dynamic"):
+        df1, info1 = parse_dynamic(doc, offer_id="offer-gp", fetched_at=FETCHED_AT)
+        df2, info2 = parse_dynamic(doc, offer_id="offer-gp", fetched_at=FETCHED_AT)
+        _, info_other = parse_dynamic(
+            doc, offer_id="offer-other", fetched_at=FETCHED_AT
+        )
+
+    assert len(df1) == 4
+    pd.testing.assert_frame_equal(df1, df2)
+    assert info1["exchange_kind"] == "snapshot"
+    assert info1["without_message_container"] is True
+    assert info2["exchange_kind"] == "snapshot"
+    assert info2["without_message_container"] is True
+    assert info_other["exchange_kind"] == "snapshot"
+    assert info_other["without_message_container"] is True
+    assert info1["publication_time"] == pd.Timestamp("2026-11-30T22:30:00Z")
+    assert info1["table_references"] == ("a0000000-0000-4000-8000-000000000001",)
+
+    warnings = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert warnings == []
+    notices = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "without messageContainer" in rec.getMessage()
+    ]
+    assert len(notices) == 2
+    assert "offer_id=offer-gp" in notices[0]
+    assert "offer_id=offer-other" in notices[1]
+
+    by_id = df1.set_index("refill_point_idg")
+    assert by_id.loc["a3000000-0000-4000-8000-000000000001", "raw_status"] == (
+        "available"
+    )
+    assert by_id.loc["a3000000-0000-4000-8000-000000000002", "raw_status"] == (
+        "charging"
+    )
+    assert by_id.loc["a3000000-0000-4000-8000-000000000003", "raw_status"] == (
+        "outOfOrder"
+    )
+    assert by_id.loc["a3000000-0000-4000-8000-000000000004", "raw_status"] == (
+        "available"
+    )
 
 
 def test_extended_status_value():
@@ -549,6 +615,7 @@ def test_empty_or_static_payload_returns_empty_df_with_schema(caplog):
     assert df_empty["price_kwh"].dtype == "float64"
     assert str(df_empty["observed_at"].dtype) == "datetime64[ns, UTC]"
     assert info_empty["exchange_kind"] == "unknown"
+    assert info_empty["without_message_container"] is False
     assert info_empty["publication_time"] is None
     assert info_empty["fetched_at"] == FETCHED_AT
 
@@ -562,6 +629,7 @@ def test_empty_or_static_payload_returns_empty_df_with_schema(caplog):
     assert df_stat.empty
     assert list(df_stat.columns) == STATUS_COLUMNS
     assert info_stat["exchange_kind"] == "unknown"
+    assert info_stat["without_message_container"] is False
 
 
 def test_input_validation_errors():
@@ -664,9 +732,11 @@ def test_empty_sites_unknown_wrapper_and_fallback_shapes(caplog):
         }
     }
     with caplog.at_level(logging.WARNING, logger="etl.afir.parser"):
-        df_top, _ = parse_dynamic(
+        df_top, info_top = parse_dynamic(
             doc_top_payload, offer_id="o-top", fetched_at=FETCHED_AT
         )
+    assert info_top["exchange_kind"] == "snapshot"
+    assert info_top["without_message_container"] is True
     assert "Multiple currencies" in caplog.text
     assert len(df_top) == 1
     row = df_top.iloc[0]

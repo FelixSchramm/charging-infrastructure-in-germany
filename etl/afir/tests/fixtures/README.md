@@ -6,7 +6,7 @@
 
 Die Struktur stammt aus den offiziellen Beispielen des Mobilithek-Profils, Version 01-00-00, Revision 2: [MobilithekDE/AFIR-DATEX-II-Recharging-Profil](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil), `Releases/Version 01-00-00/Schema und Beispiele/EnergyInfrastructure{Table,Status}Publication/*_rev2.json`. Inhalte sind ersetzt, Feldnamen und Schachtelung bleiben. Alle Dateien wurden einmalig gegen die JSON-Schemas dieses Profils geprüft und sind schemakonform. Das gilt auch für die beobachteten Abweichungen unten, denn das Schema erlaubt `occupied` und beide Ladepunkt-Statusobjekte.
 
-Statische Dateien haben die Wurzel `payload.aegiEnergyInfrastructureTablePublication` ohne Message-Container. Dynamische Dateien liegen im `messageContainer` mit `exchangeInformation`.
+Statische Dateien haben die Wurzel `payload.aegiEnergyInfrastructureTablePublication` ohne Message-Container. Dynamische Dateien liegen regulär im `messageContainer` mit `exchangeInformation`; einzelne Anbieter (z. B. GP JOULE Connect, siehe `dyn_gpjoule_like.json`) liefern die Statuspublikation ohne `messageContainer` direkt unter `payload`.
 
 ## Dateien
 
@@ -38,6 +38,7 @@ Je ein statisches und ein dynamisches Paket im Stil der Live-Befunde vom 30.11./
 | `dyn_tesla_like.json` | Snapshot mit Zeitstempeln in UTC (`Z`), `reference.idG` ist die EVSE-ID. Status `occupied` statt `charging`, dazu `available` und `unknown`. |
 | `stat_enbw_like.json` | EVSE-ID in `idG`. Die numerische BNetzA-Kennung steht in `station.externalIdentifier[]` unter dem Typ `operatorIdBNetzA`, am Betreiberobjekt dagegen der Kurzcode. Preise netto (`taxIncluded = false`, `taxRate = 19`), `pricePerMinute` mit `timeBasedApplicability` (`fromMinute`/`toMinute = 0`). `energyRate.idG = "adHoc"` bei **allen** Tarifen, also nicht eindeutig. Der Ladepunkt mit zwei Steckern hat zwei gleiche Tarifeinträge. Profilname `Afir Energy Infrastructure`. |
 | `dyn_enbw_like.json` | `deltaPull`, `reference.idG` ist die EVSE-ID, das Statusobjekt heißt `aegiRefillPointStatus` (das Profilbeispiel nutzt `aegiElectricChargingPointStatus`). Ein Ladepunkt wechselt auf `charging`, der andere wiederholt Status und Zeitstempel unverändert. |
+| `dyn_gpjoule_like.json` | **Kein** `messageContainer`, oberste Ebene ist direkt `payload` mit `modelBaseVersionG`, `profileNameG`, `profileVersionG` und `aegiEnergyInfrastructureStatusPublication` (wie am 02./04.12.2026 bei GP JOULE Connect beobachtet, #132). Enthält alle 4 Ladepunkte aus `stat_small.json` (`aegiElectricChargingPointStatus`, 2 Standorte, 3 Stationen) als Gesamtabbild ohne `codedExchangeProtocol`. |
 
 ## Was bewusst fehlt
 

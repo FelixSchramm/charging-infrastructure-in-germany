@@ -73,7 +73,7 @@ from etl.afir.output import (
     write_sites,
     write_state,
 )
-from etl.afir.parser.parse_dynamic import parse_dynamic
+from etl.afir.parser.parse_dynamic import _logged_without_container, parse_dynamic
 from etl.afir.parser.parse_static import (
     POINT_COLUMNS,
     _empty_points_df,
@@ -177,6 +177,7 @@ class _PackageStats:
     total: int = 0
     snapshots: int = 0
     deltas: int = 0
+    snapshots_without_container: int = 0
 
 
 def _parse_iso_day(value: date | str) -> date:
@@ -479,6 +480,8 @@ def _iter_dynamic_packages(
             kind = package_info.get("exchange_kind")
             if kind == "snapshot":
                 stats.snapshots += 1
+                if package_info.get("without_message_container"):
+                    stats.snapshots_without_container += 1
             elif kind == "delta":
                 stats.deltas += 1
             yield status_df, package_info
@@ -654,6 +657,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     :raises OSError: if an output file cannot be written
     """
     started = time.monotonic()
+    _logged_without_container.clear()
     partition_day = _parse_iso_day(day)
     base_dir = Path(data_dir)
     start_utc, end_utc = day_bounds_utc(partition_day)
@@ -730,6 +734,7 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
                     offer_carry_in,
                     offer_stats.snapshots,
                     offer_stats.deltas,
+                    offer_stats.snapshots_without_container,
                 )
 
                 offer_minutes = state_minutes(

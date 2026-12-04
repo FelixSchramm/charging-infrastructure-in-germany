@@ -245,11 +245,12 @@ Der dynamische Parser wandelt ein DATEX-II-v3-Statuspaket (`aegiEnergyInfrastruc
 
 **Ausgabe:**
 
-- **`package_info` (`dict`)** enthält `exchange_kind` (`snapshot` für `snapshotPull`/`snapshotPush`, `delta` für `deltaPull`/`deltaPush`, sonst `unknown` mit Warnung aus `messageContainer.exchangeInformation.exchangeContext.codedExchangeProtocol`), `publication_time` (UTC-Zeitstempel oder `None`), `fetched_at` (Abruf- oder Empfangszeit in UTC), `table_references` (IDs aus `tableReference[].idG`) und `payload_hash` (SHA-256 des normalisierten Paket-JSONs).
+- **`package_info` (`dict`)** enthält `exchange_kind` (`snapshot` für `snapshotPull`/`snapshotPush` sowie für Statuspakete ohne `messageContainer`, `delta` für `deltaPull`/`deltaPush`, sonst `unknown` mit Warnung aus `messageContainer.exchangeInformation.exchangeContext.codedExchangeProtocol`), `without_message_container` (`bool`, `True` bei Statuspublikationen direkt unter `payload` ohne `messageContainer`), `publication_time` (UTC-Zeitstempel oder `None`), `fetched_at` (Abruf- oder Empfangszeit in UTC), `table_references` (IDs aus `tableReference[].idG`) und `payload_hash` (SHA-256 des normalisierten Paket-JSONs).
 - **`status_df` (eine Zeile je Ladepunktstatus bzw. je `energyRateUpdate`):** `offer_id`, `refill_point_idg` (`reference.idG`), `refill_point_version` (`reference.versionG`), `raw_status` (`status.value`, bei `extendedG` der `extendedValueG`), `observed_at` (UTC), `energy_rate_idg`, `price_kwh`, `price_minute`, `price_session`, `currency` (aus `energyRateUpdate`, sonst `None`/`NaN`). Eine `evse_id` wird hier bewusst **nicht** aufgelöst; die Zuordnung `refill_point_idg → evse_id` erfolgt in #77 über die Stammdaten.
 
 **Regeln:**
 
+- **Pakete ohne `messageContainer` (GP-JOULE-Variante, #132):** Liefert ein dynamisches Angebot die Statuspublikation (`aegiEnergyInfrastructureStatusPublication`) direkt unter `payload` ohne `messageContainer`, fehlt `codedExchangeProtocol` ganz. Der Parser behandelt solche Pakete als Gesamtabbild (`exchange_kind = "snapshot"`, `without_message_container = True`) und protokolliert einmal je Angebot und Lauf einen `INFO`-Hinweis. Pakete **mit** `messageContainer`, aber fehlendem oder unbekanntem `codedExchangeProtocol` sowie Pakete ohne Statuspublikation bleiben `unknown` mit Warnung.
 - **Statusobjekte und Live-Varianten:** Unterstützt sowohl `aegiElectricChargingPointStatus` (Profil, Tesla) als auch `aegiRefillPointStatus` (EnBW). Profilversionen (`modelBaseVersionG`, `profileVersionG`) werden per `INFO`-Log protokolliert und nicht geprüft. `plannedRefillPointStatus` beschreibt keinen aktuellen Zustand und wird ignoriert. Statuswerte wie Teslas `occupied` bleiben unverändert in `raw_status` (Klassenabbildung folgt in #76).
 - **Zeitstempel-Rückfallkette (`observed_at` in UTC):** `lastUpdated` am Ladepunkt → `lastUpdated` an der Station → `publicationTime` → `fetched_at`. Ungültige ISO-8601-Werte lösen eine Warnung aus und fallen auf die nächste Ebene zurück.
 - **Preisänderungen (`energyRateUpdate`):** `pricePerKWh`, `pricePerMinute`, `basePrice`/`flatRate` (`price_session`) und `free` (`0.0` für ungesetzte Preisfelder) werden wie im Stammdaten-Parser verarbeitet (inklusive Netto-zu-Brutto-Umrechnung bei `taxIncluded = false`). Ohne `energyRateUpdate` bleiben alle Preisfelder `None`/`NaN`.
@@ -400,7 +401,7 @@ Der Qualitätsbericht macht sichtbar, welche Betreiber brauchbare Daten liefern 
 
 | Funktion | Zweck |
 |---|---|
-| `stream_facts(events, carry_in, snapshots, deltas)` | zählt während der Verarbeitung eines Angebots, was danach nicht mehr im Speicher liegt (Events, Pakete, `planned`/`removed`); `build_day` ruft sie je Angebot auf |
+| `stream_facts(events, carry_in, snapshots, deltas, snapshots_without_container=0)` | zählt während der Verarbeitung eines Angebots, was danach nicht mehr im Speicher liegt (Events, Pakete inklusive Snapshots ohne `messageContainer`, `planned`/`removed`); `build_day` ruft sie je Angebot auf |
 | `build_quality(day, facts, daily, state, sites, fetchlog)` | berechnet die Zeilen aller Angebote aus den fertigen Tagestabellen und dem Abrufprotokoll |
 | `write_quality(df, base_path, day)` | schreibt die Partition atomar wie die anderen Tagestabellen; eine Wiederholung ersetzt sie, eine Zeile mit anderem `date` löst `ValueError` aus |
 | `log_worst_offers(quality, count=5)` | loggt die Angebote mit der niedrigsten mittleren Abdeckung |
@@ -417,7 +418,8 @@ Der Qualitätsbericht macht sichtbar, welche Betreiber brauchbare Daten liefern 
 | `points_without_evse_id` | Ladepunkte mit Stammdatenzeile, aber ohne EVSE-ID; sie fehlen in `afir_daily` |
 | `station_id_bnetza_pct` | Anteil der Ladepunkte mit Stammdatenzeile, deren `station_id_bnetza` im BNetzA-Register gefunden wurde (`match_method = station_id`, #86); `NULL` ohne Register oder Stammdaten |
 | `planned_points`, `removed_points` | Ladepunkte, die am Tag oder im Carry-in `planned` bzw. `removed` gemeldet haben; sie zählen in `afir_daily` als `out_of_order` und verzerren die Störungsquote, wenn sie dauerhaft stillgelegt sind |
-| `snapshot_count`, `delta_count` | gelesene Snapshots und Deltas des Tages |
+| `snapshot_count`, `delta_count` | gelesene Snapshots (inklusive Pakete ohne `messageContainer`) und Deltas des Tages |
+| `snapshots_without_container` | davon gelesene Statuspakete ohne `messageContainer` (#132), die als Snapshot verarbeitet wurden |
 | `limit_unavailable_pct` | Anteil der Pull-Durchgänge des Tages mit `final_outcome` `limit` oder `unavailable`, `NULL` ohne Durchgang (Push-Angebote) |
 | `minutes_since_data` | Minuten vom letzten Durchgang (oder Push-Herzschlag) mit gespeicherten Paketen bis zum Tagesende, `NULL` wenn der Tag kein Paket brachte |
 
