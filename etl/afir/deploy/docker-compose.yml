@@ -91,9 +91,14 @@ services:
       AFIR_R2_BUCKET: "${AFIR_R2_BUCKET:-}"
       AFIR_R2_ACCESS_KEY_ID: "${AFIR_R2_ACCESS_KEY_ID:-}"
       AFIR_R2_SECRET_ACCESS_KEY: "${AFIR_R2_SECRET_ACCESS_KEY:-}"
-    # Only the data directory: the daily service needs no certificate or secrets file.
     volumes:
       - "${AFIR_HOST_DATA_DIR:?Set AFIR_HOST_DATA_DIR in .env}:/data"
+      - type: bind
+        source: ../../../02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101
+        target: /app/02_data/02_meta_data/vg250_01-01.gk3.shape.ebenen/vg250_ebenen_0101
+        read_only: true
+        bind:
+          create_host_path: false
     # The day build holds pandas frames and DuckDB; start with 1 GB, check in #92.
     deploy:
       resources:

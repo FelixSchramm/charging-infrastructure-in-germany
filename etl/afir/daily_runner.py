@@ -44,6 +44,7 @@ from etl.afir.retention import (
     resolve_retention_days,
 )
 from etl.afir.serving import SERVING_DIR
+from etl.bnetza import update_data as bnetza_update
 
 __all__ = ["RUN_TIME", "build_parser", "main", "run_loop", "run_once"]
 
@@ -228,6 +229,18 @@ def main(
         return 2
 
     logger.info("AFIR daily runner started (data_dir=%s)", data_dir)
+    shapefile = bnetza_update.SHAPEFILE
+    try:
+        with shapefile.open("rb") as source:
+            source.read(1)
+    except OSError as exc:
+        logger.warning(
+            "Cannot read district shapefile %s: %s. "
+            "District aggregates may be incomplete. Check the VG250 bind mount.",
+            shapefile,
+            exc,
+        )
+
     stop_event = threading.Event()
     previous_handlers = _install_signal_handlers(stop_event)
     try:
