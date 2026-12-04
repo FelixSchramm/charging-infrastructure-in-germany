@@ -12,7 +12,7 @@ Die Pipeline verbindet statische Angaben je Ladepunkt mit zeitlich geordneten St
 | `tests/fixtures/` | Synthetische Beispiele für Offline-Tests |
 | `docs/` | Feldkataloge und technische Messergebnisse |
 
-Der Feldkatalog beschreibt IDs, Preise und Statuswerte an einem vollständigen Beispiel. Der frühere Testbericht dokumentiert mTLS, bedingte GET-Anfragen und anbieterspezifische Unterschiede. [EnBW-Feldkatalog](docs/afir-enbw-datenfelder-2026-12-01.md) · [Testbericht zur Mobilithek](docs/afir-testbericht-2026-11-30.md)
+Der Feldkatalog beschreibt IDs, Preise und Statuswerte an einem vollständigen Beispiel. Der frühere Testbericht dokumentiert mTLS, bedingte GET-Anfragen und anbieterspezifische Unterschiede. [EnBW-Feldkatalog](docs/afir-enbw-datenfelder-2026-12-01.md) · [Testbericht zur Mobilithek](docs/afir-testbericht-2026-11-30.md) · [Push-Entscheidung](docs/afir-push-entscheidung-2026-12-04.md)
 
 ## Lokaler Betrieb
 
