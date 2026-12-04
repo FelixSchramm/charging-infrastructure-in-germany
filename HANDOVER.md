@@ -1,7 +1,7 @@
 ---
-next_role: REVIEWER
-current_issue: 132
-current_pr: 137
+next_role: WORKER
+current_issue: 133
+current_pr: null
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -34,22 +34,33 @@ Updated after every completed Worker and Reviewer session.
 - All 587 tests, Ruff, Black, and `docker compose config` checks passed on
   `f55e9b3ceb8a90d379e4cae4a44b7740d8983ef7`.
   [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/136#issuecomment-7404555410)
+- Issue **#132** closed after PR **#137** merged into `agents/afir` at
+  `48ddb1b`. `parse_dynamic` treats dynamic status publications without
+  `messageContainer` as `exchange_kind="snapshot"` (`without_message_container=True`)
+  with a one-time `INFO` log per offer and run (reset in `build_day`), while
+  keeping packages with `messageContainer` and unknown/missing protocol as
+  `unknown`. `QUALITY_SCHEMA` adds non-nullable `int32` column
+  `snapshots_without_container` (defaulting to `0` in `stream_facts` /
+  `build_quality`). Added synthetic fixture `dyn_gpjoule_like.json`, tests
+  covering parser, `events.py`, `quality.py`, `status.py`, and `build_day`,
+  and updated `etl/afir/README.md`, `etl/afir/tests/fixtures/README.md`, and
+  (in reviewer commit `f366c3a`) `04_documents/data-model.md`.
+- All 593 tests, Ruff, and Black passed on
+  `f366c3a20333e452304cc4006a3d5ca30bab6ba3`.
+  [PR review](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/137#issuecomment-7404881188)
 
 ## In progress
 
-- Issue **#132** implemented on branch `issue-132-no-message-container` (commit `e042577`), PR **#137** open against `agents/afir`:
-  `parse_dynamic` treats dynamic status publications without `messageContainer` as `exchange_kind="snapshot"` (`package_info["without_message_container"] = True`) with a one-time `INFO` log per offer and run while keeping packages with `messageContainer` and unknown/missing protocol as `unknown`. `QUALITY_SCHEMA` adds non-nullable `int32` column `snapshots_without_container` (tracked alongside `snapshot_count` in `build_day` / `stream_facts`). Added synthetic fixture `dyn_gpjoule_like.json`, tests (593 passed, Ruff and Black clean), and updated `etl/afir/README.md` and `etl/afir/tests/fixtures/README.md`.
-  [PR #137](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/137)
+- None — ready to start issue **#133**.
 
 ## Next step
 
-- Review and merge PR **#137** for issue **#132** into `agents/afir`, then close issue **#132**.
-  [PR #137](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/137) · [Issue #132](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/132)
+- `WORKER`: Implement issue **#133** (`fix(afir): EVSE-ID ohne typeOfIdentifier erkennen (GLS Mobility)`) on a feature branch from `agents/afir` and open a non-draft PR against `agents/afir`.
+  [Issue #133](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/133)
 
 ## Open questions / decisions taken
 
-- Added `snapshots_without_container` (`int32`, non-nullable, subset of `snapshot_count`) to `QUALITY_SCHEMA` rather than altering the existing `snapshot_count`/`delta_count` integer fields; `stream_facts` and `build_quality` default it to `0` for backward compatibility.
-- Cleared `parse_dynamic._logged_without_container` at the start of `build_day` so long-running `daily_runner` processes log once per offer and day run (not once per package, and not silenced permanently across days).
+- None.
 
 ## Known pitfalls
 
