@@ -146,11 +146,13 @@ eintragen und die Werte aus `.env.example` übernehmen.
 ```dotenv
 AFIR_RAW_RETENTION_DAYS=7
 AFIR_MIN_FREE_GB=20
+AFIR_DAILY_MIN_FREE_GB=5
 ```
 
 Der Tagesdienst löscht bereits aufbereitete Rohdaten, die älter als sieben
-Tage sind. Unter 20 GiB freiem Speicher setzen der Collector das Schreiben
-von Rohdaten und der Tagesdienst die Tagesaufbereitung aus.
+Tage sind. Unter 20 GiB freiem Speicher setzt der Collector das Schreiben
+von Rohdaten aus, der Tagesdienst baut weiter Tage bis 5 GiB. So kann die
+Aufbewahrung wieder Platz schaffen. [Speicher im Blick behalten](#6-speicher-im-blick-behalten)
 
 Beim SSD-Umzug im Deploy-Verzeichnis die Namen der laufenden AFIR-Dienste
 notieren und die Dienste anhalten.
@@ -217,9 +219,9 @@ Dort diese Variablen setzen bzw. prüfen:
     `echo` oben einsetzen)
 - Für den Collector gelten `AFIR_BASE_URL`, `AFIR_POLL_SECONDS`
   (Standard `30`), `AFIR_MAX_PACKAGES_PER_DRAIN` (Standard `500`),
-  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`). Collector und Tagesdienst teilen
-  `AFIR_MIN_FREE_GB` (Standard `10`, siehe Abschnitt 6). Für die microSD setzt
-  `.env.example` den Wert `20`.
+  `AFIR_CURSOR_MAX_AGE_MIN` (Standard `60`) und `AFIR_MIN_FREE_GB` (Standard
+  `10`, für die microSD `20`). Der Tagesdienst hat mit `AFIR_DAILY_MIN_FREE_GB`
+  (Standard `5`) eine eigene, niedrigere Grenze (siehe Abschnitt 6).
 - Der Tagesdienst verwendet `AFIR_RAW_RETENTION_DAYS` (Standard `14`, für die microSD
   `7`) und `AFIR_EVENTS_RETENTION_DAYS` (Standard leer). [Aufbewahrung](#aufbewahrung)
 - **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
@@ -523,8 +525,9 @@ die älter als `AFIR_RAW_RETENTION_DAYS` sind.
   Fehler). Ist der Bucket gesetzt, aber eine andere `AFIR_R2_*`-Variable leer,
   steht deren Name im Log.
 - **Ungültige Speichereinstellung.** Bei einem ungültigen `AFIR_MIN_FREE_GB`,
-  `AFIR_RAW_RETENTION_DAYS` oder `AFIR_EVENTS_RETENTION_DAYS` beendet sich der
-  Tagesdienst sofort mit Exit-Code 2 und einer Fehlermeldung im Log.
+  `AFIR_DAILY_MIN_FREE_GB`, `AFIR_RAW_RETENTION_DAYS` oder
+  `AFIR_EVENTS_RETENTION_DAYS` beendet sich der Tagesdienst sofort mit
+  Exit-Code 2 und einer Fehlermeldung im Log.
 - **`Cannot read .../state/last_built_day`:** Die Marke ist beschädigt. Der Dienst
   rechnet dann nichts, damit keine Lücke unbemerkt bleibt. Den Inhalt prüfen
   (`cat /srv/afir/state/last_built_day`, erwartet wird ein Datum wie
@@ -595,12 +598,19 @@ Durchgang erscheint dann eine `WARNING` im Log und das Abrufprotokoll bekommt
 selbst weiter; in der Zwischenzeit verfallene Pakete lassen sich nicht
 nachholen.
 
-Der Tagesdienst prüft dieselbe Grenze auf `AFIR_DATA_DIR` vor jedem Tag.
-Bei zu wenig Platz (`Low disk space`) oder einer fehlgeschlagenen Messung
-(`Disk space check failed`) nennt die Warnung den aufgeschobenen Tag. Der
-Dienst lädt anschließend die vorhandenen Serving-Dateien hoch und wendet die
-Aufbewahrung an. `state/last_built_day` schützt die Rohdaten aufgeschobener
-Tage für das nächste Nachholen.
+Der Tagesdienst prüft vor jedem Tag eine eigene, niedrigere Grenze auf
+`AFIR_DATA_DIR`: `AFIR_DAILY_MIN_FREE_GB` (Standard 5 GiB). Die Aufbewahrung
+löscht nur Rohdaten bereits aufbereiteter Tage. Stünden beide Dienste bei
+derselben Grenze still, würde nichts mehr aufbereitet und nichts mehr
+gelöscht, und der Collector bliebe dauerhaft stehen. Deshalb muss
+`AFIR_DAILY_MIN_FREE_GB` kleiner als `AFIR_MIN_FREE_GB` sein; sonst steht beim
+Start eine `WARNING` im Log.
+
+Bei zu wenig Platz (`Low disk space ... below AFIR_DAILY_MIN_FREE_GB`) oder
+einer fehlgeschlagenen Messung (`Disk space check failed`) nennt die Warnung
+den aufgeschobenen Tag. Der Dienst lädt anschließend die vorhandenen
+Serving-Dateien hoch und wendet die Aufbewahrung an. `state/last_built_day`
+schützt die Rohdaten aufgeschobener Tage für das nächste Nachholen.
 
 ### Aufbewahrung
 
