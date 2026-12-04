@@ -1,7 +1,7 @@
 ---
-next_role: WORKER
+next_role: REVIEWER
 current_issue: 134
-current_pr: null
+current_pr: 139
 integration_branch: agents/afir
 issues: [130, 131, 132, 133, 134]
 ---
@@ -66,16 +66,46 @@ Updated after every completed Worker and Reviewer session.
 
 ## In progress
 
-- None — ready to start issue **#134**.
+- Issue **#134** implemented on branch `issue-134-net-price-vat-fallback` (HEAD
+  `eed9c92901fda590b62d13512903284d47fe13e4`) and opened as non-draft
+  [PR #139](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/139)
+  against `agents/afir`:
+  - Country VAT fallback (`COUNTRY_VAT_RATES`, `DEFAULT_COUNTRY_CODE = "DE"` =
+    19 %) for net prices (`taxIncluded = false`) without `taxRate` in both
+    `parse_static` (address `countryCode` on station -> site -> `DE`, never
+    `publicationCreator.country`) and `parse_dynamic` (`DE` default). Unknown
+    explicit country codes warn and leave gross price `None`.
+  - Added `tax_rate_assumed` (`bool`) to `TARIFF_COLUMNS`, `STATUS_COLUMNS`,
+    and propagated through `events.py`, `STATE_SCHEMA`, `prices.py`, and
+    `DAILY_SCHEMA` (with backwards-compatible fallback for pre-#134
+    `afir_state` carry-in).
+  - Counted skipped unsupported `priceType` entries per offer and price type in
+    `parse_static` (`tariffs_df.attrs["skipped_price_types"]`) and
+    `parse_dynamic` (`package_info["skipped_price_types"]`), summarized logs to
+    prevent per-entry spam, and reported combined counts in `afir_quality`
+    (`skipped_price_count` and `skipped_price_types`).
+  - Added synthetic fixture `stat_eclearing_like.json`, tests across parsers,
+    events, prices, quality, serving, and `build_day`, and updated
+    `etl/afir/README.md`, `etl/afir/tests/fixtures/README.md`, and
+    `04_documents/data-model.md`.
+  - Verified: `uv run pytest` (642 passed), `uv run ruff check .`, and
+    `uv run black --check etl/afir/` all green.
 
 ## Next step
 
-- `WORKER`: Implement issue **#134** (`fix(afir): Nettopreise ohne Steuersatz und übersprungene Preisarten (e-clearing.net u. a.)`) on a feature branch from `agents/afir` and open a non-draft PR against `agents/afir`.
-  [Issue #134](https://github.com/FelixSchramm/charging-infrastructure-in-germany/issues/134)
+- `REVIEWER`: Review and merge
+  [PR #139](https://github.com/FelixSchramm/charging-infrastructure-in-germany/pull/139)
+  for issue **#134** into `agents/afir`, close issue **#134**, and update
+  `HANDOVER.md`.
 
 ## Open questions / decisions taken
 
-- None.
+- **Propagated `tax_rate_assumed` to `afir_daily` (#134):** `tariffs_df` and
+  `status_df` exist only in memory during `build_day`, so propagating
+  `tax_rate_assumed` (`bool`, non-nullable) through `afir_events` and
+  `afir_state` into `afir_daily` makes assumed-VAT prices auditable on disk
+  while staying backwards-compatible with pre-#134 carry-ins and DuckDB
+  `serving.py` (`union_by_name=true`). Serving files stay unchanged.
 
 ## Known pitfalls
 
