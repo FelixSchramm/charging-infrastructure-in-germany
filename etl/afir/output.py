@@ -130,6 +130,7 @@ SITES_SCHEMA = pa.schema(
         pa.field("refill_point_idg", pa.string()),
         pa.field("refill_point_version", pa.string()),
         pa.field("evse_id", pa.string()),
+        pa.field("evse_id_source", pa.string()),
         pa.field("station_id_bnetza", pa.string()),
         pa.field("operator_id", pa.string()),
         pa.field("latitude", pa.float64()),

@@ -30,6 +30,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
+from etl.afir.parser.parse_static import EVSE_ID_PATTERN, normalize_evse_id
 from etl.bnetza import update_data as bnetza_update
 from etl.r2_storage import CHARGING_KEY, read_parquet
 
@@ -654,7 +655,11 @@ def _build_register_index(register: pd.DataFrame) -> _RegisterIndex:
                 anon_points.append(_RegisterPoint(None, kw, None))
                 continue
             evse_key = lp_str.split("#", 1)[0].strip()
-            evse_id = evse_key if _EVSE_ID_RE.match(evse_key) else None
+            evse_id = (
+                normalize_evse_id(evse_key)
+                if (EVSE_ID_PATTERN.fullmatch(evse_key) or _EVSE_ID_RE.match(evse_key))
+                else None
+            )
             existing = evse_map.get(evse_key)
             if existing is None:
                 evse_map[evse_key] = (lp_str, kw, evse_id)
@@ -825,18 +830,24 @@ def _match_station_points(
     used_afir: set[int] = set()
     used_reg: set[int] = set()
 
-    # Step 1: exact EVSE-ID match when unique on both sides.
+    # Step 1: exact EVSE-ID match when unique on both sides (ignoring ``*``
+    # separators so e.g. ``DE*EBW*E100*1`` matches ``DEEBWE1001``).
+    def _evse_cmp_key(evse_id: str | None) -> str | None:
+        return evse_id.replace("*", "").upper() if evse_id else None
+
     afir_by_evse: dict[str, list[int]] = {}
     for a_idx, (_, evse_id, _) in enumerate(afir_points):
-        if evse_id:
-            afir_by_evse.setdefault(evse_id, []).append(a_idx)
+        cmp_key = _evse_cmp_key(evse_id)
+        if cmp_key:
+            afir_by_evse.setdefault(cmp_key, []).append(a_idx)
     reg_by_evse: dict[str, list[int]] = {}
     for r_idx, reg_pt in enumerate(reg_points):
-        if reg_pt.evse_id:
-            reg_by_evse.setdefault(reg_pt.evse_id, []).append(r_idx)
+        cmp_key = _evse_cmp_key(reg_pt.evse_id)
+        if cmp_key:
+            reg_by_evse.setdefault(cmp_key, []).append(r_idx)
 
-    for evse_id, a_indices in afir_by_evse.items():
-        r_indices = reg_by_evse.get(evse_id)
+    for evse_key, a_indices in afir_by_evse.items():
+        r_indices = reg_by_evse.get(evse_key)
         if r_indices is not None and len(a_indices) == 1 and len(r_indices) == 1:
             a_idx = a_indices[0]
             r_idx = r_indices[0]
@@ -856,9 +867,10 @@ def _match_station_points(
     reg_matches: dict[int, list[int]] = {j: [] for j in rem_reg}
     for a_idx in rem_afir:
         _, a_evse, p_a = afir_points[a_idx]
+        a_key = _evse_cmp_key(a_evse)
         for r_idx in rem_reg:
-            r_evse = reg_points[r_idx].evse_id
-            if a_evse is not None and r_evse is not None and a_evse != r_evse:
+            r_key = _evse_cmp_key(reg_points[r_idx].evse_id)
+            if a_key is not None and r_key is not None and a_key != r_key:
                 continue
             if _powers_match(p_a, reg_points[r_idx].power_kw):
                 afir_matches[a_idx].append(r_idx)
@@ -1049,10 +1061,8 @@ def match_bnetza(sites: pd.DataFrame, register: pd.DataFrame | None) -> pd.DataF
         for p in positions:
             evse_val = evse_col[p]
             evse_str = (
-                str(evse_val).strip()
-                if evse_val is not None
-                and not pd.isna(evse_val)
-                and str(evse_val).strip()
+                normalize_evse_id(str(evse_val))
+                if evse_val is not None and not pd.isna(evse_val)
                 else None
             )
             p_kw = _finite_float(power_col[p])

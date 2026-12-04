@@ -342,3 +342,41 @@ def test_gpjoule_like_variant():
     entries = list(status_entries(doc))
     assert len(entries) == 4
     assert [e["reference"]["idG"] for e in entries] == static_ids
+
+
+def test_gls_like_variant():
+    """Verify GLS-like static fixture with untyped, explicit, and invalid IDs.
+
+    :return: None
+    """
+    doc = load("stat_gls_like.json")
+    points = list(static_points(doc))
+    assert len(points) == 5
+
+    stations = {s["idG"]: s for _, s, _ in points}.values()
+    assert all("externalIdentifier" not in s for s in stations)
+
+    by_id = {p["idG"]: p for _, _, p in points}
+    assert all(uuid.UUID(pid) for pid in by_id)
+
+    untyped_no_star = by_id["d3000000-0000-4000-8000-000000000001"][
+        "externalIdentifier"
+    ][0]
+    assert "typeOfIdentifier" not in untyped_no_star
+    assert untyped_no_star["identifier"] == "DESYGE0000001"
+
+    untyped_lower = by_id["d3000000-0000-4000-8000-000000000002"]["externalIdentifier"][
+        0
+    ]
+    assert "typeOfIdentifier" not in untyped_lower
+    assert untyped_lower["identifier"] == "de*syg*e0000002"
+
+    explicit = by_id["d3000000-0000-4000-8000-000000000003"]["externalIdentifier"][0]
+    assert explicit["typeOfIdentifier"]["extendedValueG"] == "evseId"
+
+    invalid = by_id["d3000000-0000-4000-8000-000000000004"]["externalIdentifier"][0]
+    assert "typeOfIdentifier" not in invalid
+    assert invalid["identifier"] == "NOT-AN-EVSE-ID"
+
+    other_type = by_id["d3000000-0000-4000-8000-000000000005"]["externalIdentifier"][0]
+    assert other_type["typeOfIdentifier"]["extendedValueG"] == "stationIdBNetzA"

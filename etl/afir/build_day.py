@@ -343,7 +343,11 @@ def _load_previous_sites(data_dir: Path, day: date) -> tuple[date, pd.DataFrame]
     for snap_day, snap_dir in candidates:
         sites_file = snap_dir / _SITES_FILE
         if sites_file.is_file() and not sites_file.is_symlink():
-            return snap_day, pd.read_parquet(sites_file)[POINT_COLUMNS]
+            prev_df = pd.read_parquet(sites_file)
+            for col in POINT_COLUMNS:
+                if col not in prev_df.columns:
+                    prev_df[col] = None
+            return snap_day, prev_df[POINT_COLUMNS]
     return None
 
 

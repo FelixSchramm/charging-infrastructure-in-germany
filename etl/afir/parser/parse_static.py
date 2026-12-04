@@ -21,7 +21,14 @@ logger = logging.getLogger(__name__)
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _EVSE_ID_RE = re.compile(r"^[A-Z]{2}\*")
+EVSE_ID_PATTERN = re.compile(
+    r"^([A-Z]{2})\*?([A-Z0-9]{3})\*?E([A-Z0-9*]{1,31})$", re.IGNORECASE
+)
 _NUMERIC_RE = re.compile(r"[0-9]+")
+
+EVSE_ID_SOURCE_EXPLICIT = "evse_id"
+EVSE_ID_SOURCE_FALLBACK = "untyped_external_id"
+EVSE_ID_SOURCE_IDG = "idg"
 
 POINT_COLUMNS = [
     "offer_id",
@@ -31,6 +38,7 @@ POINT_COLUMNS = [
     "refill_point_idg",
     "refill_point_version",
     "evse_id",
+    "evse_id_source",
     "station_id_bnetza",
     "operator_id",
     "latitude",
@@ -190,23 +198,77 @@ def _find_external_id(identifiers: Any, kind: str) -> str | None:
     return None
 
 
-def _extract_evse_id(point: dict[str, Any]) -> str | None:
-    """Extract the EVSE-ID of a charging point.
+def normalize_evse_id(value: str | None) -> str | None:
+    """Normalize an EVSE-ID to canonical eMI3 form ``CC*OOO*E<rest>`` (uppercase).
 
-    Prefers ``externalIdentifier`` with ``extendedValueG == "evseId"``. Falls
-    back to ``idG`` when it matches the EVSE-ID country prefix (``^[A-Z]{2}\\*``),
-    as observed live for Tesla and EnBW.
+    Inserts ``*`` separators after the 2-letter country code and 3-character
+    operator ID and uppercases the identifier so representations with and
+    without ``*`` (for example ``DEXXXE0000001`` and ``DE*XXX*E0000001``)
+    compare equal, while keeping any ``*`` inside the power-outlet suffix
+    (such as ``DE*SYA*E1001*1``) intact for compatibility with existing curated
+    tables and BNetzA IDs. Values that do not match :data:`EVSE_ID_PATTERN` are
+    returned stripped unchanged.
+
+    :param value: raw EVSE-ID string, or ``None``
+    :return: normalized EVSE-ID string, or ``None`` if blank or ``None``
+    """
+    text = _non_empty_str(value)
+    if text is None:
+        return None
+    match = EVSE_ID_PATTERN.fullmatch(text)
+    if match is None:
+        return text
+    country, operator, rest = match.groups()
+    return f"{country}*{operator}*E{rest}".upper()
+
+
+def _has_identifier_type(entry: dict[str, Any]) -> bool:
+    """Return whether an ``externalIdentifier`` entry specifies a ``typeOfIdentifier``.
+
+    :param entry: single dict from ``externalIdentifier``
+    :return: ``True`` if ``typeOfIdentifier`` is present and non-empty
+    """
+    raw_type = entry.get("typeOfIdentifier")
+    if raw_type is None:
+        return False
+    if isinstance(raw_type, dict):
+        return any(_non_empty_str(val) is not None for val in raw_type.values())
+    return _non_empty_str(raw_type) is not None
+
+
+def _extract_evse_id(point: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract and normalize the EVSE-ID of a charging point and its source.
+
+    Selection order:
+    1. ``externalIdentifier`` entry with ``typeOfIdentifier == "evseId"``
+       (source ``"evse_id"``).
+    2. Fallback: ``externalIdentifier`` entry **without** ``typeOfIdentifier``
+       whose ``identifier`` matches :data:`EVSE_ID_PATTERN` (GLS Mobility
+       live convention; source ``"untyped_external_id"``). Entries with any
+       other set ``typeOfIdentifier`` are never used as EVSE-IDs.
+    3. Fallback: ``idG`` starting with a two-letter country code and ``*``
+       (Tesla and EnBW live convention; source ``"idg"``).
 
     :param point: ``aegiElectricChargingPoint`` dict
-    :return: EVSE-ID string, or ``None`` if unavailable
+    :return: tuple ``(evse_id, evse_id_source)``, or ``(None, None)``
     """
-    evse_id = _find_external_id(point.get("externalIdentifier"), "evseId")
+    ext_ids = point.get("externalIdentifier")
+    evse_id = _find_external_id(ext_ids, "evseId")
     if evse_id is not None:
-        return evse_id
+        return normalize_evse_id(evse_id), EVSE_ID_SOURCE_EXPLICIT
+
+    for entry in _as_list(ext_ids):
+        entry_dict = _as_dict(entry)
+        if _has_identifier_type(entry_dict):
+            continue
+        candidate = _non_empty_str(entry_dict.get("identifier"))
+        if candidate is not None and EVSE_ID_PATTERN.fullmatch(candidate):
+            return normalize_evse_id(candidate), EVSE_ID_SOURCE_FALLBACK
+
     idg = _non_empty_str(point.get("idG"))
     if idg is not None and _EVSE_ID_RE.match(idg):
-        return idg
-    return None
+        return normalize_evse_id(idg), EVSE_ID_SOURCE_IDG
+    return None, None
 
 
 def _extract_station_id_bnetza(station: dict[str, Any]) -> str | None:
@@ -767,6 +829,7 @@ def parse_static(
                             continue
 
                         refill_point_idg = _non_empty_str(point.get("idG"))
+                        evse_id, evse_id_source = _extract_evse_id(point)
                         max_power_kw, connector_types = _extract_connectors(point)
                         last_updated = (
                             _non_empty_str(point.get("lastUpdated")) or station_updated
@@ -782,7 +845,8 @@ def parse_static(
                                 "refill_point_version": _non_empty_str(
                                     point.get("versionG")
                                 ),
-                                "evse_id": _extract_evse_id(point),
+                                "evse_id": evse_id,
+                                "evse_id_source": evse_id_source,
                                 "station_id_bnetza": station_id_bnetza,
                                 "operator_id": operator_id,
                                 "latitude": lat,
