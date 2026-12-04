@@ -1336,6 +1336,7 @@ def test_daily_runner_checks_shapefile_index_before_district_enrichment(
     monkeypatch.delenv("AFIR_R2_BUCKET", raising=False)
     monkeypatch.delenv("AFIR_RAW_RETENTION_DAYS", raising=False)
     monkeypatch.delenv("AFIR_MIN_FREE_GB", raising=False)
+    monkeypatch.delenv("AFIR_DAILY_MIN_FREE_GB", raising=False)
     monkeypatch.delenv("AFIR_EVENTS_RETENTION_DAYS", raising=False)
     monkeypatch.setattr(
         shutil, "disk_usage", lambda _path: SimpleNamespace(free=50 * BYTES_PER_GB)

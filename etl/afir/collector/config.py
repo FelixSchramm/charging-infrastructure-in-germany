@@ -25,6 +25,8 @@ DEFAULT_POLL_SECONDS = 30
 DEFAULT_MAX_PACKAGES_PER_DRAIN = 500
 DEFAULT_CURSOR_MAX_AGE_MIN = 60
 DEFAULT_MIN_FREE_GB = 10.0
+# Lower than the collector default so retention can still free space (see below).
+DEFAULT_DAILY_MIN_FREE_GB = 5.0
 
 KINDS = ("dyn", "stat")
 MODES = ("pull", "push")
@@ -145,7 +147,7 @@ def _env_positive_float(env: Mapping[str, str], name: str, default: float) -> fl
 
 
 def resolve_min_free_gb(env: Mapping[str, str] | None = None) -> float:
-    """Read the minimum free disk space shared by the collector and daily runner.
+    """Read the minimum free disk space the collector needs to write raw data.
 
     :param env: environment mapping; defaults to ``os.environ``
     :return: minimum free space in GiB
@@ -153,6 +155,23 @@ def resolve_min_free_gb(env: Mapping[str, str] | None = None) -> float:
     """
     source = os.environ if env is None else env
     return _env_positive_float(source, "AFIR_MIN_FREE_GB", DEFAULT_MIN_FREE_GB)
+
+
+def resolve_daily_min_free_gb(env: Mapping[str, str] | None = None) -> float:
+    """Read the minimum free disk space the daily runner needs to build a day.
+
+    It must stay below ``AFIR_MIN_FREE_GB``: raw retention only frees days that
+    are already built, so a daily runner that stops together with the
+    collector would leave both stuck until manual cleanup.
+
+    :param env: environment mapping; defaults to ``os.environ``
+    :return: minimum free space in GiB
+    :raises ConfigError: if ``AFIR_DAILY_MIN_FREE_GB`` is invalid
+    """
+    source = os.environ if env is None else env
+    return _env_positive_float(
+        source, "AFIR_DAILY_MIN_FREE_GB", DEFAULT_DAILY_MIN_FREE_GB
+    )
 
 
 def load_config(
