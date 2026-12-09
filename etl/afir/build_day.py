@@ -488,6 +488,8 @@ def _iter_dynamic_packages(
             if payload is None:
                 continue
             status_df, package_info = parse_dynamic(payload, offer_id, arrived_at)
+            if package_info.get("test_request"):
+                continue
             stats.total += 1
             kind = package_info.get("exchange_kind")
             if kind == "snapshot":

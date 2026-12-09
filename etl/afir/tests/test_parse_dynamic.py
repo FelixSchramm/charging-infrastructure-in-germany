@@ -801,3 +801,26 @@ def test_empty_sites_unknown_wrapper_and_fallback_shapes(caplog):
     assert row["energy_rate_idg"] == "rate-direct"
     assert row["currency"] == "EUR"
     assert row["price_kwh"] == pytest.approx(0.5)
+
+
+def test_portal_test_request_yields_no_rows_and_no_warning(caplog):
+    payload = load_payload(FIXTURES / "push_test_request.json")
+    fetched_at = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc)
+
+    with caplog.at_level(logging.INFO):
+        df, info = parse_dynamic(payload, "offer-test", fetched_at)
+
+    assert df.empty
+    assert list(df.columns) == STATUS_COLUMNS
+    assert info["test_request"] is True
+    assert info["exchange_kind"] == "unknown"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "Skipping Mobilithek test request" in caplog.text
+
+
+def test_regular_packages_are_not_flagged_as_test_request():
+    payload = load_payload(FIXTURES / "dyn_snapshot.json")
+    _, info = parse_dynamic(
+        payload, "offer-a", datetime(2026, 12, 9, tzinfo=timezone.utc)
+    )
+    assert info["test_request"] is False

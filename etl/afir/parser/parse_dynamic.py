@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 
+from etl.afir.parser.connection_check import is_mobilithek_test_request
 from etl.afir.parser.parse_static import (
     _MISSING_PRICE_TYPE,
     DEFAULT_COUNTRY_CODE,
@@ -56,6 +57,7 @@ _EXCHANGE_PROTOCOL_MAP: dict[str, str] = {
 }
 
 _logged_without_container: set[str] = set()
+_logged_test_request: set[str] = set()
 _logged_assumed_vat: set[str] = set()
 _logged_skipped_price_types: set[tuple[str, str]] = set()
 
@@ -63,6 +65,7 @@ _logged_skipped_price_types: set[tuple[str, str]] = set()
 def _reset_log_caches() -> None:
     """Clear per-run one-time log caches for dynamic parsing."""
     _logged_without_container.clear()
+    _logged_test_request.clear()
     _logged_assumed_vat.clear()
     _logged_skipped_price_types.clear()
 
@@ -349,8 +352,10 @@ def parse_dynamic(
         ``exchange_kind`` (``"snapshot"``, ``"delta"``, or ``"unknown"``),
         ``without_message_container`` (``bool``), ``publication_time`` (UTC
         :class:`pandas.Timestamp` or ``None``), ``fetched_at`` (UTC),
-        ``payload_hash``, ``table_references`` (IDs), and
+        ``payload_hash``, ``table_references`` (IDs),
         ``skipped_price_types`` (dict mapping unsupported ``priceType`` to count)
+        and ``test_request`` (``True`` for the Mobilithek portal's connection
+        test, which yields no rows, #150)
     :raises TypeError: if ``payload`` is not a dict or ``fetched_at`` is not a
         :class:`datetime.datetime`
     :raises ValueError: if ``fetched_at`` is timezone-naive
@@ -365,21 +370,36 @@ def parse_dynamic(
         raise ValueError("fetched_at must be timezone-aware")
 
     fetched_utc = pd.Timestamp(fetched_at.astimezone(timezone.utc))
-    payload_objs = _iter_status_payload_objects(payload)
-    exchange_kind, without_message_container = _extract_exchange_kind(
-        payload, offer_id, has_status_payload=bool(payload_objs)
-    )
     # Hash the payload before adding receipt time to any observations.
     payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     package_info: dict[str, Any] = {
-        "exchange_kind": exchange_kind,
-        "without_message_container": without_message_container,
+        "exchange_kind": "unknown",
+        "without_message_container": False,
         "publication_time": None,
         "fetched_at": fetched_utc,
         "payload_hash": sha256(payload_json.encode()).hexdigest(),
         "table_references": (),
         "skipped_price_types": {},
+        "test_request": False,
     }
+
+    if is_mobilithek_test_request(payload):
+        # Stored before #150 by the push receiver; carries no status data.
+        package_info["test_request"] = True
+        if offer_id not in _logged_test_request:
+            _logged_test_request.add(offer_id)
+            logger.info(
+                "Skipping Mobilithek test request package for offer_id=%s",
+                offer_id,
+            )
+        return _empty_status_df(), package_info
+
+    payload_objs = _iter_status_payload_objects(payload)
+    exchange_kind, without_message_container = _extract_exchange_kind(
+        payload, offer_id, has_status_payload=bool(payload_objs)
+    )
+    package_info["exchange_kind"] = exchange_kind
+    package_info["without_message_container"] = without_message_container
     publication_time: pd.Timestamp | None = None
 
     if not payload_objs:
