@@ -1,0 +1,32 @@
+{
+  "payload": [
+    {
+      "_version": "testRequest",
+      "_modelBaseVersion": "testRequest",
+      "commonGenericPublication": {
+        "genericPublicationName": "testRequest",
+        "feedType": "testRequest",
+        "publicationTime": "2017-11-16T11:04:00Z",
+        "publicationCreator": {
+          "country": "testRequest",
+          "nationalIdentifier": "testRequest"
+        }
+      }
+    }
+  ],
+  "exchangeInformation": {
+    "_modelBaseVersion": "testRequest",
+    "exchangeContext": {
+      "supplierOrCisRequester": {
+        "internationalIdentifier": {
+          "country": "testRequest",
+          "nationalIdentifier": "testRequest"
+        }
+      }
+    },
+    "dynamicInformation": {
+      "exchangeStatus": "testRequest",
+      "messageGenerationTimestamp": "2017-11-16T11:04:00Z"
+    }
+  }
+}

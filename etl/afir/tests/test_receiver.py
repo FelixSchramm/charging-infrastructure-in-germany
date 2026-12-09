@@ -852,3 +852,36 @@ def test_non_ascii_token_returns_404(tmp_path: Path) -> None:
 
     assert status_line == b"HTTP/1.1 404 Not Found"
     assert not (tmp_path / "raw").exists()
+
+
+@pytest.mark.parametrize("content_encoding", [None, "gzip"])
+def test_portal_test_request_is_acked_but_not_stored_or_counted(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    content_encoding: str | None,
+) -> None:
+    payload = (FIXTURES_DIR / "push_test_request.json").read_bytes()
+    headers = {"Content-Type": "application/json"}
+    if content_encoding:
+        payload = gzip.compress(payload, mtime=0)
+        headers["Content-Encoding"] = content_encoding
+
+    with caplog.at_level(logging.INFO), _running_server(tmp_path) as (server, port):
+        status, resp_headers, raw_resp = _http_request(
+            port,
+            "POST",
+            f"/push/{TOKEN}/{SUB_SNAPSHOT.subscription_id}",
+            body=payload,
+            headers=headers,
+        )
+        heartbeat_path = server.flush_heartbeat(
+            datetime(2026, 12, 1, 8, 16, tzinfo=timezone.utc)
+        )
+
+    _parse_ack(status, resp_headers, raw_resp)
+    assert not (tmp_path / "raw/afir/dyn").exists()
+    (line,) = iter_fetchlog(heartbeat_path)
+    assert line["packages"] == {SUB_SNAPSHOT.offer_id: 0, SUB_ENBW.offer_id: 0}
+    assert "Mobilithek-Testanfrage quittiert, nicht gespeichert" in caplog.text
+    assert TOKEN not in caplog.text
+    assert SUB_SNAPSHOT.subscription_id not in caplog.text

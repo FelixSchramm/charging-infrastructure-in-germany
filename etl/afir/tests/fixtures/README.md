@@ -42,6 +42,12 @@ Je ein statisches und ein dynamisches Paket im Stil der Live-Befunde vom 30.11./
 | `stat_gls_like.json` | 1 Standort, 1 Station ohne `externalIdentifier` (also ohne `stationIdBNetzA`), 5 Ladepunkte mit UUID-`idG` nach dem GLS-Mobility-Befund vom 02./04.12.2026 (#133): zwei gültige EVSE-IDs in `externalIdentifier` **ohne** `typeOfIdentifier` (ohne `*` als `DESYGE0000001` und kleingeschrieben mit `*` als `de*syg*e0000002`), ein regulärer Eintrag mit `typeOfIdentifier = evseId`, ein ungültiger Eintrag ohne `typeOfIdentifier` (`NOT-AN-EVSE-ID`) und ein EVSE-ähnlicher Eintrag mit anderem `typeOfIdentifier` (`stationIdBNetzA`), der nicht als EVSE-ID übernommen werden darf. |
 | `stat_eclearing_like.json` | 1 Standort, 1 Station in Deutschland (`countryCode = DE`, aber ausländischer `publicationCreator.country = NL` wie bei einem internationalen Hub), 2 Ladepunkte nach dem e-clearing.net-Befund vom 02./04.12.2026 (#134): alle `energyPrice`-Einträge tragen `taxIncluded = false` **ohne** `taxRate`, abgedeckt sind `pricePerKWh`, `pricePerMinute`, `flatRate` sowie übersprungene Preisarten (`other` und `parkingFee`). |
 
+### Sonderpakete
+
+| Datei | Inhalt |
+|---|---|
+| `push_test_request.json` | Paket, das „Verbindung testen“ im Mobilithek-Portal per Push schickt (beobachtet am 09.12.2026, #150): alle Werte lauten `testRequest`, `publicationTime` ist `2017-11-16T11:04:00Z`, es gibt keinen `messageContainer` und kein `codedExchangeProtocol`. Der Empfänger quittiert es, speichert es aber nicht; `parse_dynamic` überspringt es. Der Inhalt von `exchangeInformation` ist angenommen. |
+
 ## Was bewusst fehlt
 
 Nur das, was für Status, Zuordnung und Preise nötig ist, ist abgebildet. Es fehlen: Helpdesk, Stellplatzgruppen, Ausstattung (`amenities`, `supplementalFacility`), `mobilityServiceProvider`, `roamingPlatform`, `energyDistributor`, Einfahrten (`entrance`), Polygone, Fotos, Öffnungszeiten mit Zeitplan (alle Standorte und Stationen sind durchgehend offen), Ausnahmezeiträume, Spannungen, Smart-Charging-Angaben und Zahlungsarten (außer bei `stat_enbw_like.json`). Ebenso fehlen Zählerstände, geladene kWh und Sitzungs-IDs, die laut Feldkatalog auch live nicht vorkommen. HTTP-Kopfzeilen (`ETag`, `Last-Modified`) sind kein Teil der Dateien. Collector-Tests legen sie in ihren Mocks an.

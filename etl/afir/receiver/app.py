@@ -45,6 +45,10 @@ from etl.afir.collector.config import (
 )
 from etl.afir.collector.fetchlog import append_receiver_heartbeat
 from etl.afir.collector.raw import RawWrite, append_raw
+from etl.afir.parser.connection_check import (
+    TEST_REQUEST_MARKER,
+    is_mobilithek_test_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,11 +106,13 @@ class _PayloadInfo:
     :param coded_exchange_protocol: exchange protocol echoed in the ack XML
     :param national_identifier: ``publicationCreator.nationalIdentifier`` if present
     :param table_references: ``tableReference`` ``idG``/``id`` values if present
+    :param is_test_request: package is the portal's "Verbindung testen" request
     """
 
     coded_exchange_protocol: str = DEFAULT_CODED_EXCHANGE_PROTOCOL
     national_identifier: str | None = None
     table_references: tuple[str, ...] = ()
+    is_test_request: bool = False
 
 
 def _env_text(env: Mapping[str, str], name: str, default: str) -> str:
@@ -361,10 +367,16 @@ def _inspect_xml(body: bytes) -> _PayloadInfo:
     protocol = DEFAULT_CODED_EXCHANGE_PROTOCOL
     national_identifier: str | None = None
     table_refs: list[str] = []
+    is_test_request = False
 
     for elem in root.iter():
         name = _local_name(elem.tag)
-        if name == "codedExchangeProtocol":
+        if (
+            name == "genericPublicationName"
+            and (elem.text or "").strip() == TEST_REQUEST_MARKER
+        ):
+            is_test_request = True
+        elif name == "codedExchangeProtocol":
             text = (elem.text or "").strip()
             if not text:
                 for child in elem:
@@ -395,6 +407,7 @@ def _inspect_xml(body: bytes) -> _PayloadInfo:
         coded_exchange_protocol=protocol,
         national_identifier=national_identifier,
         table_references=tuple(table_refs),
+        is_test_request=is_test_request,
     )
 
 
@@ -419,6 +432,9 @@ def _inspect_json(body: bytes) -> _PayloadInfo:
             "Push JSON payload is not a JSON object; storing raw body unchanged"
         )
         return _PayloadInfo()
+
+    if is_mobilithek_test_request(data):
+        return _PayloadInfo(is_test_request=True)
 
     container = data.get("messageContainer")
     mc = container if isinstance(container, dict) else data
@@ -718,6 +734,12 @@ class PushRequestHandler(BaseHTTPRequestHandler):
 
         content_type = self.headers.get("Content-Type")
         info = _inspect_payload(body, content_type or "")
+        if info.is_test_request:
+            # Portal "Verbindung testen": ack so the test passes, but never
+            # store it or count it, otherwise it reaches the daily aggregation.
+            logger.info("Mobilithek-Testanfrage quittiert, nicht gespeichert")
+            self._send_ack(info.coded_exchange_protocol)
+            return
         sub = resolve_subscription(self.server.subscriptions, path_sub_id, info)
 
         seq, received_utc, received_at = self.server.next_sequence_and_time()
@@ -758,9 +780,16 @@ class PushRequestHandler(BaseHTTPRequestHandler):
             return
 
         self.server.record_package(sub.offer_id)
+        self._send_ack(info.coded_exchange_protocol)
 
+    def _send_ack(self, coded_exchange_protocol: str) -> None:
+        """Send the gzip-compressed ``putSnapshotDataOutput`` receipt.
+
+        :param coded_exchange_protocol: protocol echoed in the receipt
+        :return: ``None``
+        """
         ack_dt, _ = _format_received_at(self.server.now_ns())
-        ack_xml = build_ack_xml(info.coded_exchange_protocol, ack_dt)
+        ack_xml = build_ack_xml(coded_exchange_protocol, ack_dt)
         ack_gzip = gzip.compress(ack_xml, mtime=0)
         self._send_response_bytes(
             200,
