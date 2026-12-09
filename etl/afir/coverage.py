@@ -27,6 +27,7 @@ from etl.afir.collector.fetchlog import FETCHLOG_DIR, iter_fetchlog
 __all__ = [
     "ALIVE_COLUMNS",
     "ALIVE_OUTCOMES",
+    "FAILED_OUTCOMES",
     "BERLIN_TZ",
     "GAP_COLUMNS",
     "alive_minutes",
@@ -44,6 +45,8 @@ GAP_COLUMNS = ["offer_id", "gap_start", "gap_end"]
 
 # Outcomes proving the collector drained or actively processed the feed.
 ALIVE_OUTCOMES = frozenset({"not_modified", "limit"})
+# Outcomes of a failed drain; filling never bridges a minute with one of these.
+FAILED_OUTCOMES = frozenset({"empty", "unavailable", "error"})
 
 
 def day_bounds_utc(day: date | str) -> tuple[datetime, datetime]:
@@ -70,23 +73,35 @@ def day_bounds_utc(day: date | str) -> tuple[datetime, datetime]:
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
-def load_fetchlog(data_dir: Path | str, day: date | str) -> list[dict[str, Any]]:
+def load_fetchlog(
+    data_dir: Path | str, day: date | str, margin_minutes: int = 0
+) -> list[dict[str, Any]]:
     """Load all fetch log records covering one ``Europe/Berlin`` calendar day.
 
     Iterates every UTC hourly file ``raw/afir/fetchlog/date=YYYY-MM-DD/HHZ.jsonl``
     whose hour falls in the Berlin day (23, 24, or 25 files across the UTC date
     boundary). Missing hourly files are skipped quietly and treated as outages
-    by :func:`alive_minutes` and :func:`gaps`.
+    by :func:`alive_minutes` and :func:`gaps`. With ``margin_minutes`` the
+    hourly files of that many minutes before and after the day are read too,
+    so :func:`alive_minutes` can bridge pull intervals across midnight; all
+    other consumers filter records to the day bounds themselves.
 
     :param data_dir: pipeline data directory containing ``raw/afir/fetchlog``
     :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :param margin_minutes: extra minutes to read before and after the day
     :return: list of decoded fetch log records in chronological file/write order
+    :raises ValueError: if ``margin_minutes`` is negative
     """
+    if margin_minutes < 0:
+        raise ValueError(f"margin_minutes must be >= 0, got {margin_minutes}")
     start_utc, end_utc = day_bounds_utc(day)
+    margin = timedelta(minutes=margin_minutes)
+    start_utc -= margin
+    end_utc += margin
     base_dir = Path(data_dir) / FETCHLOG_DIR
     records: list[dict[str, Any]] = []
 
-    hour = start_utc
+    hour = start_utc.replace(minute=0, second=0, microsecond=0)
     while hour < end_utc:
         path = base_dir / f"date={hour:%Y-%m-%d}" / f"{hour:%H}Z.jsonl"
         if path.is_file():
@@ -119,10 +134,37 @@ def _parse_run_at(raw_value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _mark_minute(
+    seen_minutes: dict[str, set[int]] | None,
+    failed_by_offer: dict[str, list[bool]] | None,
+    offer_id: str,
+    minute_idx: int,
+    n_minutes: int,
+    *,
+    failed: bool,
+) -> None:
+    """Record that an offer appears in a minute and whether that minute failed.
+
+    :param seen_minutes: optional per-offer set of minute indexes, updated in place
+    :param failed_by_offer: optional per-offer failed-minute grid, updated in place
+    :param offer_id: offer identifier
+    :param minute_idx: minute index inside the scanned window
+    :param n_minutes: length of the scanned window in minutes
+    :param failed: whether the minute must not be bridged
+    :return: ``None``
+    """
+    if seen_minutes is not None:
+        seen_minutes.setdefault(offer_id, set()).add(minute_idx)
+    if failed and failed_by_offer is not None:
+        failed_by_offer.setdefault(offer_id, [False] * n_minutes)[minute_idx] = True
+
+
 def _collect_day_state(
     fetchlog: Iterable[Mapping[str, Any]],
     start_utc: datetime,
     end_utc: datetime,
+    failed_by_offer: dict[str, list[bool]] | None = None,
+    seen_minutes: dict[str, set[int]] | None = None,
 ) -> tuple[dict[str, list[bool]], dict[str, list[datetime]]]:
     """Scan fetch log records once into per-offer alive grids and reset times.
 
@@ -132,8 +174,14 @@ def _collect_day_state(
     when ``alive`` is ``True``.
 
     :param fetchlog: iterable of fetch log record mappings
-    :param start_utc: inclusive UTC start of the Berlin day
-    :param end_utc: exclusive UTC end of the Berlin day
+    :param start_utc: inclusive UTC start of the scanned window
+    :param end_utc: exclusive UTC end of the scanned window
+    :param failed_by_offer: optional dict filled in place with a per-minute
+        grid per offer of failed pull drains (:data:`FAILED_OUTCOMES`),
+        heartbeats with ``alive != True`` and cursor resets; filling never
+        bridges into such a minute
+    :param seen_minutes: optional dict filled in place with the minute indexes
+        at which each offer appears in the log
     :return: ``(alive_by_offer, resets_by_offer)`` for all dynamic offers seen
         within ``[start_utc, end_utc)``
     """
@@ -164,6 +212,14 @@ def _collect_day_state(
                 flags = alive_by_offer[offer_id]
                 if is_alive:
                     flags[minute_idx] = True
+                _mark_minute(
+                    seen_minutes,
+                    failed_by_offer,
+                    offer_id,
+                    minute_idx,
+                    n_minutes,
+                    failed=not is_alive,
+                )
             continue
 
         results = record.get("results")
@@ -180,33 +236,102 @@ def _collect_day_state(
                 continue
             offer_id = raw_offer_id.strip()
             flags = alive_by_offer[offer_id]
-            if entry.get("final_outcome") in ALIVE_OUTCOMES:
+            outcome = entry.get("final_outcome")
+            if outcome in ALIVE_OUTCOMES:
                 flags[minute_idx] = True
+            _mark_minute(
+                seen_minutes,
+                failed_by_offer,
+                offer_id,
+                minute_idx,
+                n_minutes,
+                failed=outcome in FAILED_OUTCOMES or entry.get("reset") is True,
+            )
             if entry.get("reset") is True:
                 resets_by_offer[offer_id].append(run_utc)
 
     return dict(alive_by_offer), dict(resets_by_offer)
 
 
+def _fill_pull_intervals(
+    flags: list[bool], failed: list[bool] | None, max_interval_min: int
+) -> list[bool]:
+    """Mark minutes between two alive minutes as alive if the interval is short.
+
+    A pull cycle over all subscriptions takes several minutes, so a feed is
+    only logged once per cycle. As long as two successful drains are at most
+    ``max_interval_min`` minutes apart, the Mobilithek buffers every package in
+    between and the delta chain stays intact (see :func:`gaps`), so the status
+    of every minute in between is known. Intervals containing a failed drain
+    (:data:`FAILED_OUTCOMES`), a heartbeat with ``alive != True`` or a cursor
+    reset are not bridged.
+
+    :param flags: per-minute alive flags from the fetch log
+    :param failed: per-minute failed-drain flags, or ``None``
+    :param max_interval_min: longest bridged distance between two alive minutes
+    :return: new list of filled alive flags
+    """
+    filled = list(flags)
+    previous: int | None = None
+    for idx, is_alive in enumerate(flags):
+        if failed is not None and failed[idx]:
+            # A failed drain or a cursor reset ends the bridgeable interval;
+            # an alive minute with a reset can still start the next one.
+            previous = idx if is_alive else None
+            continue
+        if not is_alive:
+            continue
+        if previous is not None and 1 < idx - previous <= max_interval_min:
+            for between in range(previous + 1, idx):
+                filled[between] = True
+        previous = idx
+    return filled
+
+
 def alive_minutes(
-    fetchlog: Iterable[Mapping[str, Any]], day: date | str
+    fetchlog: Iterable[Mapping[str, Any]],
+    day: date | str,
+    cursor_max_age_min: int | None = None,
 ) -> pd.DataFrame:
     """Compute minute-level feed availability per offer for one Berlin day.
 
     A minute is ``alive = True`` for an offer if at least one collector run in
     that UTC minute ended with ``final_outcome`` in ``{"not_modified", "limit"}``,
     or if a push receiver heartbeat with ``alive = True`` listed the offer in
-    that minute. ``empty``, ``unavailable``, ``error``, and minutes without any
-    log record are ``alive = False``.
+    that minute. Minutes between two such alive minutes are alive too when the
+    two are at most ``AFIR_CURSOR_MAX_AGE_MIN`` minutes apart and no failed
+    drain (``empty``, ``unavailable``, ``error``) lies in between: a pull cycle
+    takes several minutes, and the Mobilithek buffers packages meanwhile, so
+    the delta chain is intact (#78 follow-up). Minutes of failed drains, longer
+    silences and minutes without any log record are ``alive = False``.
+
+    Records from up to ``AFIR_CURSOR_MAX_AGE_MIN`` minutes before and after the
+    day (see ``margin_minutes`` of :func:`load_fetchlog`) bridge intervals
+    across midnight; only offers with a record inside the day are returned.
 
     :param fetchlog: iterable of fetch log records (e.g. from :func:`load_fetchlog`)
     :param day: calendar date in ``Europe/Berlin`` (``date`` or ISO ``YYYY-MM-DD``)
+    :param cursor_max_age_min: optional override for ``AFIR_CURSOR_MAX_AGE_MIN``
     :return: DataFrame with columns ``offer_id``, ``minute`` (UTC
         ``datetime64[ns, UTC]``), and ``alive`` (``bool``), sorted by
         ``offer_id`` and ``minute``
+    :raises ValueError: if ``cursor_max_age_min`` is invalid
     """
+    max_age_min = _resolve_max_gap_minutes(cursor_max_age_min)
     start_utc, end_utc = day_bounds_utc(day)
-    alive_by_offer, _ = _collect_day_state(fetchlog, start_utc, end_utc)
+    n_day = int((end_utc - start_utc).total_seconds()) // 60
+    margin = timedelta(minutes=max_age_min)
+    failed_ext: dict[str, list[bool]] = {}
+    seen: dict[str, set[int]] = {}
+    alive_ext, _ = _collect_day_state(
+        fetchlog, start_utc - margin, end_utc + margin, failed_ext, seen
+    )
+    alive_by_offer: dict[str, list[bool]] = {}
+    for offer_id, flags in alive_ext.items():
+        if not any(max_age_min <= idx < max_age_min + n_day for idx in seen[offer_id]):
+            continue
+        filled = _fill_pull_intervals(flags, failed_ext.get(offer_id), max_age_min)
+        alive_by_offer[offer_id] = filled[max_age_min : max_age_min + n_day]
 
     if not alive_by_offer:
         return pd.DataFrame(

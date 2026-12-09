@@ -682,8 +682,8 @@ def build_day(day: date | str, data_dir: Path | str) -> DaySummary:
     max_age_min = load_config().cursor_max_age_min
     prev_snapshot = _load_previous_sites(base_dir, partition_day)
     sites_df, rates_df = _load_static_master_data(base_dir, end_utc, prev_snapshot)
-    fetchlog = load_fetchlog(base_dir, partition_day)
-    alive_df = alive_minutes(fetchlog, partition_day)
+    fetchlog = load_fetchlog(base_dir, partition_day, margin_minutes=max_age_min)
+    alive_df = alive_minutes(fetchlog, partition_day, cursor_max_age_min=max_age_min)
     gaps_df = gaps(fetchlog, partition_day, cursor_max_age_min=max_age_min)
     carry_in = _load_carry_in(base_dir, partition_day)
 

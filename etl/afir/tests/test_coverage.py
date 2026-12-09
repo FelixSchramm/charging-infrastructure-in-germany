@@ -139,21 +139,127 @@ def test_continuously_alive_with_not_modified_and_limit() -> None:
     assert str(gaps_df["gap_end"].dtype) == "datetime64[ns, UTC]"
 
 
-def test_ten_minute_outage_marks_minutes_false_without_chain_break() -> None:
-    """A 10-minute outage reduces alive minutes but does not trigger a gap.
+def test_ten_minute_silence_is_bridged_without_chain_break() -> None:
+    """Minutes between two successful drains up to 60 min apart stay alive.
 
     :return: ``None``
     """
-    outage = set(range(120, 130))  # 10 consecutive minutes
+    outage = set(range(120, 130))  # 10 consecutive minutes without a record
     records = _build_minute_records(WINTER_DAY, skip_minutes=outage)
 
     alive_df = alive_minutes(records, WINTER_DAY)
     gaps_df = gaps(records, WINTER_DAY)
 
     assert len(alive_df) == 1440
-    assert int(alive_df["alive"].sum()) == 1430
-    assert (~alive_df.iloc[120:130]["alive"]).all()
+    assert alive_df["alive"].all()
     assert gaps_df.empty
+
+
+def test_pull_cycle_every_nine_minutes_counts_as_full_coverage() -> None:
+    """One drain per ~9-minute cycle covers the day (live finding 09.12.2026).
+
+    :return: ``None``
+    """
+    start_utc, _ = day_bounds_utc(WINTER_DAY)
+    records = [
+        _pull_record(start_utc + timedelta(minutes=m, seconds=20))
+        for m in range(0, 1440, 9)
+    ]
+
+    alive_df = alive_minutes(records, WINTER_DAY)
+
+    # Last drain at minute 1439 - (1439 % 9) = 1431; minutes after it have no
+    # following drain inside the log and stay unknown.
+    assert int(alive_df["alive"].sum()) == 1432
+    assert not alive_df.iloc[1432:]["alive"].any()
+
+
+def test_silence_longer_than_cursor_max_age_is_not_bridged() -> None:
+    """A silence above ``cursor_max_age_min`` stays an outage and a gap.
+
+    :return: ``None``
+    """
+    start_utc, _ = day_bounds_utc(WINTER_DAY)
+    records = [
+        _pull_record(start_utc + timedelta(minutes=100)),
+        _pull_record(start_utc + timedelta(minutes=120)),
+        _pull_record(start_utc + timedelta(minutes=141)),
+    ]
+
+    alive_df = alive_minutes(records, WINTER_DAY, cursor_max_age_min=20)
+
+    assert alive_df.iloc[100:121]["alive"].all()
+    assert not alive_df.iloc[121:141]["alive"].any()
+    assert alive_df.iloc[141]["alive"]
+
+
+def test_failed_drain_and_reset_block_bridging() -> None:
+    """``error`` and ``reset`` runs end the bridgeable interval.
+
+    :return: ``None``
+    """
+    start_utc, _ = day_bounds_utc(WINTER_DAY)
+    records = [
+        _pull_record(start_utc + timedelta(minutes=10)),
+        _pull_record(start_utc + timedelta(minutes=15), final_outcome="error"),
+        _pull_record(start_utc + timedelta(minutes=20)),
+        _pull_record(start_utc + timedelta(minutes=30), reset=True),
+        _pull_record(start_utc + timedelta(minutes=40)),
+    ]
+
+    alive = alive_minutes(records, WINTER_DAY)["alive"].tolist()
+
+    assert alive[10] and alive[20] and alive[30] and alive[40]
+    assert not any(alive[11:20])  # error at 15 splits 10..20
+    assert not any(alive[21:30])  # reset at 30: data before it is lost
+    assert all(alive[31:40])  # the reset run itself starts a new interval
+
+
+def test_records_of_neighbour_days_bridge_midnight(tmp_path: Path) -> None:
+    """``load_fetchlog`` margin reads the previous day's last drains.
+
+    :param tmp_path: temporary data directory
+    :return: ``None``
+    """
+    start_utc, end_utc = day_bounds_utc(WINTER_DAY)
+    for run_at in (
+        start_utc - timedelta(minutes=5),
+        start_utc + timedelta(minutes=4),
+        end_utc - timedelta(minutes=3),
+        end_utc + timedelta(minutes=6),
+    ):
+        append_fetchlog(
+            tmp_path,
+            run_at,
+            [
+                FetchLogResult(
+                    offer_id="offer-a",
+                    subscription_id="101",
+                    kind="dyn",
+                    packages=1,
+                    final_outcome="not_modified",
+                    reset=False,
+                    http_status=304,
+                    last_modified=None,
+                    bytes=0,
+                    error=None,
+                )
+            ],
+        )
+
+    assert len(load_fetchlog(tmp_path, WINTER_DAY)) == 2
+    records = load_fetchlog(tmp_path, WINTER_DAY, margin_minutes=60)
+    assert len(records) == 4
+
+    alive = alive_minutes(records, WINTER_DAY)["alive"].tolist()
+
+    assert len(alive) == 1440
+    # Previous day's drain (-5 min) bridges to the drain at minute 4 and the
+    # drain at minute 1437 bridges to the next day's drain (+6 min).
+    assert all(alive[:5])
+    assert all(alive[1437:])
+    # Minute 4 -> 1437 is far beyond 60 min and stays an outage.
+    assert not any(alive[5:1437])
 
 
 def test_two_hour_outage_triggers_chain_break_gap() -> None:
@@ -594,9 +700,12 @@ def test_out_of_day_bounds_non_utc_offset_and_datetime_run_at() -> None:
         },
     ]
 
+    # The record one second before the day lies inside the bridging margin:
+    # it is not a minute of the day itself, but bridges minutes 0..4 up to the
+    # drain at minute 5 (a reset there only blocks bridging *into* it).
     alive_df = alive_minutes(records, WINTER_DAY)
     assert len(alive_df) == 1440
-    assert int(alive_df["alive"].sum()) == 2
-    assert alive_df.iloc[5]["alive"]
+    assert int(alive_df["alive"].sum()) == 7
+    assert alive_df.iloc[:6]["alive"].all()
+    assert not alive_df.iloc[6:1439]["alive"].any()
     assert alive_df.iloc[1439]["alive"]
-    assert not alive_df.iloc[0]["alive"]
