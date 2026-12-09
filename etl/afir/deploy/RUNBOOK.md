@@ -534,13 +534,57 @@ curl -s --compressed -X POST -H 'Content-Type: application/json' \
   "https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>"
 ```
 
+Auf `hal` selbst löst `<host>.<tailnet>.ts.net` über MagicDNS auf die
+Tailnet-Adresse auf; ein `curl` von dort testet dann nicht den Weg über das
+Internet. Für einen echten Test von außen direkt auf `hal` die öffentliche
+Funnel-Adresse per DNS-over-HTTPS holen und mit `--resolve` erzwingen:
+
+```bash
+H=<host>.<tailnet>.ts.net
+IP=$(curl -s -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=$H&type=A" \
+  | python3 -c 'import json,sys;print([a["data"] for a in json.load(sys.stdin)["Answer"] if a["type"]==1][0])')
+curl -s --resolve "$H:443:$IP" -o /dev/null -w '%{http_code}\n' -X POST "https://$H/push/falsch"
+```
+
+Das Fixture-Paket landet unter `raw/afir/dyn/offer_id=unknown/` (bzw. beim
+passenden Angebot, wenn die URL eine echte `<subscription_id>` enthält). Nach
+dem Test wieder löschen, sonst geht es in die Tagesaggregation ein.
+
 Freigabe wieder entfernen: `tailscale funnel --set-path /push off`.
 Den Tailnet-Namen und den Token nie ins Repository schreiben.
 
 ### 3. Adresse in der Mobilithek hinterlegen
 
-In `~/docker/afir/secrets/subscriptions.json` das jeweilige dynamische Abo mit
-`"mode": "push"` markieren, damit der Pull-Collector es überspringt.
+Nur **dynamische** Abos auf Push umstellen. Statische Abos (Stammdaten,
+Änderung höchstens täglich) bleiben bei Pull; beide Abos eines Anbieters sind
+in der Mobilithek unabhängig voneinander.
+
+Reihenfolge, damit keine Lücke entsteht (erprobt am 09.12.2026 mit Tesla):
+
+1. Im Portal das dynamische Abo auf Push umstellen (Adresse siehe unten),
+   „Verbindung testen“, speichern. Der Collector holt das Abo währenddessen
+   weiter per Pull.
+2. Warten, bis Push-Pakete ankommen (Herzschlag, siehe Abschnitt 4). Der
+   Empfänger speichert sie auch, solange das Abo in `subscriptions.json` noch
+   auf `pull` steht; die `<subscription_id>` in der URL reicht für die Zuordnung.
+3. Erst dann in `~/docker/afir/secrets/subscriptions.json` das Abo mit
+   `"mode": "push"` markieren und **nur den Collector** neu erstellen
+   (`restart` liest die Dateien nicht neu ein):
+
+   ```bash
+   docker compose --env-file ~/docker/afir/secrets/.env up -d --no-deps --force-recreate afir-collector
+   ```
+
+   Im Log muss `push_skipped=<n>` stehen. Den Empfänger dabei **nicht** neu
+   starten (siehe Abschnitt 5, „Push bricht ab“).
+
+Pull und Push speichern in dieser Übergangszeit dieselben Pakete doppelt.
+`build_events` überspringt Pakete mit bereits gesehenem Inhalt (Hash) und
+schreibt nur echte Statuswechsel; beim Plausibilisieren (#92) trotzdem prüfen.
+
+„Verbindung testen“ schickt ein Testpaket mit `testRequest`-Feldern, das der
+Empfänger zurzeit als echtes Paket des Angebots speichert. Bis das behoben ist,
+die Zeile mit `"_version": "testRequest"` aus der Stundendatei entfernen.
 
 Im Mobilithek-Portal beim Push-Abo als Zieladresse eintragen:
 
@@ -583,6 +627,20 @@ tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 - **Mobilithek meldet HTTP 500:** Schreibfehler im Datenverzeichnis (meist Platte
   voll — mit `df -h` prüfen). Die Mobilithek wiederholt fehlgeschlagene
   Push-Pakete nicht; betroffene Pakete stehen als `ERROR`-Meldung im Log.
+- **Push bricht ab, der Empfänger ist aber `healthy`:** Schlägt eine Zustellung
+  fehl (z. B. weil der Empfänger gerade neu gestartet wird), **pausiert** die
+  Mobilithek die Zustellung des Abos und nimmt sie nicht von selbst wieder auf.
+  Der Puffer bleibt erhalten. Im Portal das Abo einmal auf Pull und wieder auf
+  Push stellen und jeweils speichern: Die Zustellung läuft dann genau beim
+  nächsten Paket weiter, ohne Verlust (beobachtet am 09.12.2026: letztes Paket
+  vor der Pause mit Daten von 08:00:57, erstes danach 08:00:58). Bis dahin das
+  Abo vorsorglich wieder auf `"mode": "pull"` stellen und den Collector neu
+  erstellen. Den Empfänger deshalb nur neu starten, wenn es nötig ist, und
+  danach prüfen, ob Pakete kommen.
+- **Nach dem Umstellen kommen alte Daten:** Die Mobilithek liefert zuerst den
+  aufgelaufenen Puffer ab dem letzten Snapshot nach (Tesla am 09.12.2026: ca.
+  1 h Rückstand, 3–5 Pakete/s, also rund das Doppelte der laufenden Rate),
+  danach laufend.
 
 ---
 

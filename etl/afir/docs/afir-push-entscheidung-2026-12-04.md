@@ -102,3 +102,28 @@ Domain nötig, läuft auf hal bereits, sofort startklar. Risiken und Gegenmittel
 5. Danach Monta, dann die übrigen dynamischen Abos in Gruppen umstellen, je
    nach Platz auf der microSD bzw. nach dem Umzug auf die SSD (#62) und nach
    dem beobachteten Funnel-Durchsatz.
+
+## Stand 09.12.2026: Tesla per Push
+
+Schritte 1–3 sind erledigt. Tesla (dynamisch) läuft seit 09:12 UTC nur noch
+per Push, das statische Tesla-Abo bleibt bei Pull.
+
+- **Funnel trägt die Last:** nach dem Umstellen 195–290 Pakete/min (3–5/s), alle
+  mit `ack` quittiert; Test von außen (falscher Token 404, `/health` über Funnel
+  404, Fixture 200 mit `ack`).
+- **Erst der Puffer:** Die Mobilithek liefert nach dem Umstellen zuerst den
+  aufgelaufenen Puffer ab dem letzten Snapshot (2,5 MB, Daten von 08:00 UTC),
+  bei ca. 1 h Rückstand. Weil sie etwa doppelt so schnell liefert, wie Tesla
+  neue Pakete erzeugt, schrumpft der Rückstand.
+- **Pause nach Fehlzustellung:** Nach 25 s hörte die Zustellung auf, kurz bevor
+  der Empfänger neu gestartet wurde (wahrscheinlich eine hängende, dann
+  abgebrochene Anfrage). Die Mobilithek nahm die Zustellung nicht von selbst
+  wieder auf. Im Portal einmal Pull und wieder Push gespeichert: Sie lief genau
+  beim nächsten Paket weiter. **Pakete gehen bei einer Pause nicht verloren**,
+  der Puffer hält sie (beantwortet die offene Frage aus #95 für den Fall
+  „Pause“; ob Pakete bei sehr großem Rückstand verfallen, bleibt offen).
+- **Testanfrage:** „Verbindung testen“ schickt ein Paket mit `testRequest`-Feldern,
+  das der Empfänger als echtes Paket speichert (Folge-Issue).
+- Ablauf und Fehlerbilder im RUNBOOK, Abschnitt 4.3 und 4.5.
+
+Weiter mit Schritt 4 (einen Tag messen), danach Monta.
