@@ -157,7 +157,11 @@ def test_event_at_start_of_day_replaces_the_carry_in():
 
 
 def test_short_feed_outage_counts_as_unknown():
-    """Minutes without a live feed are unknown, also inside a known state."""
+    """Minutes without a live feed are unknown, also inside a known state.
+
+    Silences up to ``cursor_max_age_min`` are bridged by ``alive_minutes``,
+    so the outage here is longer than that (90 min > 60 min).
+    """
     fetchlog = [
         {
             "run_at": (_at(DAY) + pd.Timedelta(minutes=minute)).isoformat(),
@@ -166,16 +170,19 @@ def test_short_feed_outage_counts_as_unknown():
             ],
         }
         for minute in range(1440)
-        if not 600 <= minute < 610
+        if not 600 <= minute < 690
     ]
 
     result = state_minutes(
-        _events(), _carry("available"), alive_minutes(fetchlog, DAY), DAY
+        _events(),
+        _carry("available"),
+        alive_minutes(fetchlog, DAY, cursor_max_age_min=60),
+        DAY,
     )
 
     row = _row(result)
-    assert _minutes(row) == [0, 1430, 0, 10]
-    assert row["coverage_pct"] == pytest.approx(100 * 1430 / 1440)
+    assert _minutes(row) == [0, 1350, 0, 90]
+    assert row["coverage_pct"] == pytest.approx(100 * 1350 / 1440)
 
 
 def test_offer_missing_from_alive_is_never_alive():
