@@ -457,7 +457,7 @@ def test_load_fetchlog_crosses_utc_date_boundary_and_skips_missing_hours(
     res = [FetchLogResult("offer-pull", "101", "dyn", "not_modified", http_status=304)]
     append_fetchlog(tmp_path, before_day, res)
     append_fetchlog(tmp_path, first_hour, res)
-    append_receiver_heartbeat(tmp_path, mid_day, {"offer-push": 0})
+    append_receiver_heartbeat(tmp_path, mid_day, {"offer-push": 2})
     append_fetchlog(tmp_path, last_hour, res)
     append_fetchlog(tmp_path, after_day, res)
 
@@ -476,8 +476,8 @@ def test_load_fetchlog_crosses_utc_date_boundary_and_skips_missing_hours(
     assert int(push_alive["alive"].sum()) == 1
 
 
-def test_receiver_heartbeat_marks_push_offers_alive_even_with_zero_packages() -> None:
-    """Push receiver heartbeats drive alive minutes and outage gaps (#96).
+def test_receiver_heartbeat_with_packages_marks_push_offers_alive() -> None:
+    """Push receiver heartbeats with packages drive alive minutes and gaps (#96).
 
     :return: ``None``
     """
@@ -495,7 +495,7 @@ def test_receiver_heartbeat_marks_push_offers_alive_even_with_zero_packages() ->
                 "run_at": run_at.isoformat(timespec="milliseconds"),
                 "source": "receiver",
                 "alive": idx != 50,
-                "packages": {"offer-push": 0},
+                "packages": {"offer-push": 1},
             }
         )
 
@@ -513,6 +513,53 @@ def test_receiver_heartbeat_marks_push_offers_alive_even_with_zero_packages() ->
     assert gaps_df.iloc[0]["gap_end"] == pd.Timestamp(
         start_utc + timedelta(minutes=290)
     )
+
+
+def test_receiver_heartbeat_without_packages_is_bridged_only_briefly() -> None:
+    """Quiet push minutes are bridged up to the cursor age, a pause is an outage.
+
+    The Mobilithek pauses a push subscription after a failed delivery while
+    the receiver keeps writing ``alive`` heartbeats with ``0`` packages.
+
+    :return: ``None``
+    """
+    start_utc, end_utc = day_bounds_utc(WINTER_DAY)
+    n_minutes = int((end_utc - start_utc).total_seconds()) // 60
+    quiet = set(range(100, 130))  # 30 minutes without packages -> bridged
+    paused_from = 1000  # paused until midnight -> outage and gap
+
+    records: list[dict[str, Any]] = []
+    for idx in range(n_minutes):
+        count = 0 if idx in quiet or idx >= paused_from else 3
+        records.append(
+            {
+                "run_at": (start_utc + timedelta(minutes=idx)).isoformat(
+                    timespec="milliseconds"
+                ),
+                "source": "receiver",
+                "alive": True,
+                "packages": {"offer-push": count, "offer-idle": 0},
+            }
+        )
+
+    alive_df = alive_minutes(records, WINTER_DAY, cursor_max_age_min=60)
+    gaps_df = gaps(records, WINTER_DAY, cursor_max_age_min=60)
+
+    push = alive_df[alive_df["offer_id"] == "offer-push"].reset_index(drop=True)
+    assert push.loc[100:129, "alive"].all()
+    assert not push.loc[paused_from:, "alive"].any()
+    assert int(push["alive"].sum()) == paused_from
+
+    idle = alive_df[alive_df["offer_id"] == "offer-idle"]
+    assert len(idle) == 1440
+    assert not idle["alive"].any()
+
+    push_gaps = gaps_df[gaps_df["offer_id"] == "offer-push"]
+    assert len(push_gaps) == 1
+    assert push_gaps.iloc[0]["gap_start"] == pd.Timestamp(
+        start_utc + timedelta(minutes=paused_from)
+    )
+    assert push_gaps.iloc[0]["gap_end"] == pd.Timestamp(end_utc)
 
 
 def test_static_entries_ignored_and_multiple_offers_isolated() -> None:

@@ -170,8 +170,12 @@ def _collect_day_state(
 
     Static subscriptions (``kind == "stat"``) are polled hourly and have no
     status stream, so they are ignored here. Push receiver heartbeats
-    (``source == "receiver"``) mark all listed offers alive for that minute
-    when ``alive`` is ``True``.
+    (``source == "receiver"``) mark a listed offer alive for that minute when
+    ``alive`` is ``True`` and at least one package of the offer was stored.
+    Minutes without packages are quiet, not alive: the Mobilithek pauses a
+    push subscription after a failed delivery while the receiver stays up, so
+    only :func:`_fill_pull_intervals` may bridge them, like the minutes
+    between two pull drains.
 
     :param fetchlog: iterable of fetch log record mappings
     :param start_utc: inclusive UTC start of the scanned window
@@ -205,12 +209,15 @@ def _collect_day_state(
             if not isinstance(packages, Mapping):
                 continue
             is_alive = record.get("alive") is True
-            for raw_offer_id in packages:
+            for raw_offer_id, count in packages.items():
                 if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
                     continue
                 offer_id = raw_offer_id.strip()
                 flags = alive_by_offer[offer_id]
-                if is_alive:
+                has_packages = (
+                    isinstance(count, int) and not isinstance(count, bool) and count > 0
+                )
+                if is_alive and has_packages:
                     flags[minute_idx] = True
                 _mark_minute(
                     seen_minutes,
@@ -297,8 +304,9 @@ def alive_minutes(
 
     A minute is ``alive = True`` for an offer if at least one collector run in
     that UTC minute ended with ``final_outcome`` in ``{"not_modified", "limit"}``,
-    or if a push receiver heartbeat with ``alive = True`` listed the offer in
-    that minute. Minutes between two such alive minutes are alive too when the
+    or if a push receiver heartbeat with ``alive = True`` counted at least one
+    package of the offer in that minute. Minutes between two such alive minutes
+    are alive too when the
     two are at most ``AFIR_CURSOR_MAX_AGE_MIN`` minutes apart and no failed
     drain (``empty``, ``unavailable``, ``error``) lies in between: a pull cycle
     takes several minutes, and the Mobilithek buffers packages meanwhile, so
