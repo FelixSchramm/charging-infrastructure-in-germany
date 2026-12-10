@@ -165,13 +165,20 @@ def _collect_day_state(
     end_utc: datetime,
     failed_by_offer: dict[str, list[bool]] | None = None,
     seen_minutes: dict[str, set[int]] | None = None,
+    quiet_push_alive: bool = False,
 ) -> tuple[dict[str, list[bool]], dict[str, list[datetime]]]:
     """Scan fetch log records once into per-offer alive grids and reset times.
 
     Static subscriptions (``kind == "stat"``) are polled hourly and have no
     status stream, so they are ignored here. Push receiver heartbeats
-    (``source == "receiver"``) mark all listed offers alive for that minute
-    when ``alive`` is ``True``.
+    (``source == "receiver"``) mark a listed offer alive for that minute when
+    ``alive`` is ``True`` and at least one package of the offer was stored.
+    Minutes without packages are quiet, not alive: the Mobilithek pauses a
+    push subscription after a failed delivery while the receiver stays up, so
+    only :func:`_fill_pull_intervals` may bridge them, like the minutes
+    between two pull drains. :func:`gaps` passes ``quiet_push_alive=True``:
+    a push pause is no chain break, because after it the Mobilithek either
+    delivers the whole buffer or starts again with a snapshot.
 
     :param fetchlog: iterable of fetch log record mappings
     :param start_utc: inclusive UTC start of the scanned window
@@ -182,6 +189,8 @@ def _collect_day_state(
         bridges into such a minute
     :param seen_minutes: optional dict filled in place with the minute indexes
         at which each offer appears in the log
+    :param quiet_push_alive: whether an ``alive`` heartbeat with ``0``
+        packages still marks the offer alive
     :return: ``(alive_by_offer, resets_by_offer)`` for all dynamic offers seen
         within ``[start_utc, end_utc)``
     """
@@ -205,12 +214,15 @@ def _collect_day_state(
             if not isinstance(packages, Mapping):
                 continue
             is_alive = record.get("alive") is True
-            for raw_offer_id in packages:
+            for raw_offer_id, count in packages.items():
                 if not isinstance(raw_offer_id, str) or not raw_offer_id.strip():
                     continue
                 offer_id = raw_offer_id.strip()
                 flags = alive_by_offer[offer_id]
-                if is_alive:
+                has_packages = (
+                    isinstance(count, int) and not isinstance(count, bool) and count > 0
+                )
+                if is_alive and (has_packages or quiet_push_alive):
                     flags[minute_idx] = True
                 _mark_minute(
                     seen_minutes,
@@ -297,8 +309,9 @@ def alive_minutes(
 
     A minute is ``alive = True`` for an offer if at least one collector run in
     that UTC minute ended with ``final_outcome`` in ``{"not_modified", "limit"}``,
-    or if a push receiver heartbeat with ``alive = True`` listed the offer in
-    that minute. Minutes between two such alive minutes are alive too when the
+    or if a push receiver heartbeat with ``alive = True`` counted at least one
+    package of the offer in that minute. Minutes between two such alive minutes
+    are alive too when the
     two are at most ``AFIR_CURSOR_MAX_AGE_MIN`` minutes apart and no failed
     drain (``empty``, ``unavailable``, ``error``) lies in between: a pull cycle
     takes several minutes, and the Mobilithek buffers packages meanwhile, so
@@ -434,7 +447,9 @@ def gaps(
     """
     max_age_min = _resolve_max_gap_minutes(cursor_max_age_min)
     start_utc, end_utc = day_bounds_utc(day)
-    alive_by_offer, resets_by_offer = _collect_day_state(fetchlog, start_utc, end_utc)
+    alive_by_offer, resets_by_offer = _collect_day_state(
+        fetchlog, start_utc, end_utc, quiet_push_alive=True
+    )
 
     offer_col: list[str] = []
     start_col: list[datetime] = []
