@@ -516,7 +516,7 @@ def test_receiver_heartbeat_with_packages_marks_push_offers_alive() -> None:
 
 
 def test_receiver_heartbeat_without_packages_is_bridged_only_briefly() -> None:
-    """Quiet push minutes are bridged up to the cursor age, a pause is an outage.
+    """Quiet push minutes are bridged up to the cursor age, a pause is unknown.
 
     The Mobilithek pauses a push subscription after a failed delivery while
     the receiver keeps writing ``alive`` heartbeats with ``0`` packages.
@@ -554,12 +554,8 @@ def test_receiver_heartbeat_without_packages_is_bridged_only_briefly() -> None:
     assert len(idle) == 1440
     assert not idle["alive"].any()
 
-    push_gaps = gaps_df[gaps_df["offer_id"] == "offer-push"]
-    assert len(push_gaps) == 1
-    assert push_gaps.iloc[0]["gap_start"] == pd.Timestamp(
-        start_utc + timedelta(minutes=paused_from)
-    )
-    assert push_gaps.iloc[0]["gap_end"] == pd.Timestamp(end_utc)
+    # A push pause is no chain break: the buffer or a snapshot follows.
+    assert gaps_df.empty
 
 
 def test_static_entries_ignored_and_multiple_offers_isolated() -> None:
