@@ -646,7 +646,7 @@ Optional meldet der Empfänger Beginn und Ende eines Stillstands per Telegram,
 wenn `AFIR_ALERT_TELEGRAM_BOT_TOKEN` und `AFIR_ALERT_TELEGRAM_CHAT_ID` in der
 `.env` gesetzt sind (ohne beide Variablen keine Netzwerkzugriffe). Sendefehler
 landen nur im Log. Die Variablen wirken erst nach einem Neustart des Empfängers;
-danach die Push-Abos wieder anstoßen (Abschnitt 5 unten).
+danach die Push-Abos wieder anstoßen (Abschnitt 4.6).
 
 ### 5. Häufige Fehler beim Push-Empfänger
 

@@ -53,7 +53,7 @@ def test_stall_warns_once_then_recovers(caplog: pytest.LogCaptureFixture) -> Non
     # The start counts as the last package, so the snapshot offer stalls first.
     assert len(first) == 1
     assert SUB_SNAPSHOT.operator in first[0] and "16 min" in first[0]
-    assert "RUNBOOK 4.5" in first[0]
+    assert "RUNBOOK 4.6" in first[0]
     assert len(again) == 1 and SUB_ENBW.operator in again[0]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2

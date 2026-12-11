@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_STALL_MINUTES = 15.0
 DEFAULT_REMIND_HOURS = 6.0
 TELEGRAM_TIMEOUT_SECONDS = 10.0
-RUNBOOK_HINT = "Im Portal Pull speichern, dann Push speichern (RUNBOOK 4.5)."
+RUNBOOK_HINT = "Im Portal Pull speichern, dann Push speichern (RUNBOOK 4.6)."
 
 _NS_PER_MINUTE = 60 * 1_000_000_000
 
