@@ -131,7 +131,7 @@ Rohdatenablage, die er mit dem Collector teilt, und die Deploy-Dateien (Image,
 Compose). Keine Ausgabe heißt: Der Empfänger muss nicht neu starten.
 
 ```bash
-git diff --stat "$ALT"..HEAD -- etl/afir/receiver etl/afir/collector/raw.py etl/afir/collector/fetchlog.py etl/afir/collector/config.py etl/afir/parser/connection_check.py etl/afir/deploy/Dockerfile etl/afir/deploy/Dockerfile.dockerignore etl/afir/deploy/docker-compose.yml pyproject.toml uv.lock
+git diff --stat "$ALT"..HEAD -- etl/afir/receiver etl/afir/collector/client.py etl/afir/collector/raw.py etl/afir/collector/fetchlog.py etl/afir/collector/config.py etl/afir/parser/connection_check.py etl/afir/deploy/Dockerfile etl/afir/deploy/Dockerfile.dockerignore etl/afir/deploy/docker-compose.yml pyproject.toml uv.lock
 ```
 
 **Ohne Ausgabe:** Nur Collector und Tagesdienst neu bauen und starten
