@@ -119,11 +119,40 @@ per Push, das statische Tesla-Abo bleibt bei Pull.
   der Empfänger neu gestartet wurde (wahrscheinlich eine hängende, dann
   abgebrochene Anfrage). Die Mobilithek nahm die Zustellung nicht von selbst
   wieder auf. Im Portal einmal Pull und wieder Push gespeichert: Sie lief genau
-  beim nächsten Paket weiter. **Pakete gehen bei einer Pause nicht verloren**,
-  der Puffer hält sie (beantwortet die offene Frage aus #95 für den Fall
-  „Pause“; ob Pakete bei sehr großem Rückstand verfallen, bleibt offen).
+  beim nächsten Paket weiter. Bei dieser **kurzen** Pause ging kein Paket
+  verloren, der Puffer hielt sie. Bei einer langen Pause gilt das nicht, siehe
+  Stand 10.12.2026.
 - **Testanfrage:** „Verbindung testen“ schickt ein Paket mit `testRequest`-Feldern,
   das der Empfänger als echtes Paket speichert (Folge-Issue).
 - Ablauf und Fehlerbilder im RUNBOOK, Abschnitt 4.3 und 4.5.
 
 Weiter mit Schritt 4 (einen Tag messen), danach Monta.
+
+## Stand 10.12.2026: lange Pause, Pakete verworfen
+
+Inzwischen liefen Tesla, EnBW und Monta per Push. Der Deploy von #151/#152
+startete `afir-receiver` am 09.12. um 17:52 MEZ neu, danach pausierte die
+Mobilithek alle drei Push-Abos. Der Empfänger blieb `healthy`, der Herzschlag
+zeigte durchgehend `0` Pakete. „Verbindung testen“ am 10.12. setzte die
+Zustellung nicht fort, erst Pull → Push speichern um 09:27–09:30 MEZ.
+
+**Antwort auf die offene Frage „Verwirft die Mobilithek Pakete bei großem
+Rückstand?“: Ja, je nach Angebot.** Erste Daten nach dem Wiederanstoßen
+(`publicationTime`):
+
+| Abo | Daten ab | Ergebnis |
+|---|---|---|
+| Tesla | 10.12. 08:59 MEZ | rund 15 h verloren |
+| Monta | 10.12. 09:04 MEZ | rund 15 h verloren |
+| EnBW | 09.12. 12:45 MEZ | ganzer Rückstand nachgeliefert |
+
+Folgen:
+
+- Jeder Neustart des Empfängers (Deploy, Reboot, Docker-Update) kostet ohne
+  Gegenmaßnahme Daten. Deploys starten ihn deshalb nur noch, wenn sich etwas
+  an ihm geändert hat, danach folgt die Checkliste zum Wiederanstoßen
+  (RUNBOOK, Abschnitte 2 und 4.6, #154).
+- Ein Wächter meldet Stillstände nach 15 min im Log, unter `/status` und
+  optional per Telegram (#153).
+- Die Abdeckung zählt Minuten mit Herzschlag, aber ohne Pakete nur noch bis
+  `AFIR_CURSOR_MAX_AGE_MIN` als abgedeckt (#156).

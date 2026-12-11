@@ -110,6 +110,56 @@ Commits sauber ohne automatischen Merge):
 git pull --ff-only
 ```
 
+### Neue Version einspielen, ohne den Push-Empfänger neu zu starten
+
+Jeder Neustart von `afir-receiver` lässt mindestens eine Zustellung scheitern.
+Die Mobilithek pausiert daraufhin **alle** Push-Abos, bis sie im Portal wieder
+angestoßen werden (Abschnitt 4.6). Bei langer Pause verwirft sie Pakete: Am
+09./10.12.2026 fehlten Tesla und Monta dadurch rund 15 h. Collector und
+Tagesdienst dürfen jederzeit neu starten, der Empfänger nur, wenn es nötig ist.
+
+Vor dem `git pull` den alten Stand merken (`git rev-parse HEAD` gibt den
+aktuellen Commit aus):
+
+```bash
+ALT=$(git rev-parse HEAD)
+git pull --ff-only
+```
+
+Prüfen, ob sich etwas geändert hat, das der Empfänger nutzt: sein Code, die
+Rohdatenablage, die er mit dem Collector teilt, und die Deploy-Dateien (Image,
+Compose). Keine Ausgabe heißt: Der Empfänger muss nicht neu starten.
+
+```bash
+git diff --stat "$ALT"..HEAD -- etl/afir/receiver etl/afir/collector/raw.py etl/afir/collector/fetchlog.py etl/afir/collector/config.py etl/afir/parser/connection_check.py etl/afir/deploy/Dockerfile etl/afir/deploy/Dockerfile.dockerignore etl/afir/deploy/docker-compose.yml pyproject.toml uv.lock
+```
+
+**Ohne Ausgabe:** Nur Collector und Tagesdienst neu bauen und starten
+(`--no-deps` startet keine abhängigen Dienste mit, der Empfänger läuft
+unverändert weiter):
+
+```bash
+cd etl/afir/deploy
+docker compose --env-file ~/docker/afir/secrets/.env up -d --build --no-deps afir-collector afir-daily
+```
+
+`--build` baut dabei das gemeinsame Image `afir-pipeline:local` neu. Der
+laufende Empfänger behält sein altes Image, bis er neu erstellt wird. Das ist
+gewollt. `docker compose ps` zeigt ihn danach weiter als `Up … (healthy)` mit
+der alten Laufzeit.
+
+**Mit Ausgabe** (oder bei einer geänderten `.env`, die der Empfänger liest):
+Den Empfänger zusammen mit den anderen Diensten neu erstellen und **direkt
+danach** die Push-Abos wieder anstoßen (Checkliste in Abschnitt 4.6):
+
+```bash
+cd etl/afir/deploy
+docker compose --env-file ~/docker/afir/secrets/.env up -d --build afir-collector afir-daily afir-receiver
+```
+
+Einen solchen Deploy möglichst bündeln und nicht nachts einspielen, damit die
+Checkliste gleich folgen kann.
+
 ### Datenverzeichnis auf der SSD anlegen
 
 Für die erste Inbetriebnahme auf der microSD gilt der folgende Abschnitt.
@@ -585,9 +635,10 @@ Pull und Push speichern in dieser Übergangszeit dieselben Pakete doppelt.
 `build_events` überspringt Pakete mit bereits gesehenem Inhalt (Hash) und
 schreibt nur echte Statuswechsel; beim Plausibilisieren (#92) trotzdem prüfen.
 
-„Verbindung testen“ schickt ein Testpaket mit `testRequest`-Feldern, das der
-Empfänger zurzeit als echtes Paket des Angebots speichert. Bis das behoben ist,
-die Zeile mit `"_version": "testRequest"` aus der Stundendatei entfernen.
+„Verbindung testen“ schickt ein Testpaket mit `testRequest`-Feldern. Der
+Empfänger quittiert es, speichert und zählt es aber nicht (#150/#151). Der Test
+setzt eine pausierte Zustellung **nicht** fort (beobachtet am 10.12.2026), dafür
+die Checkliste in Abschnitt 4.6 verwenden.
 
 Im Mobilithek-Portal beim Push-Abo als Zieladresse eintragen:
 
@@ -663,11 +714,21 @@ danach die Push-Abos wieder anstoßen (Abschnitt 4.6).
 - **Push bricht ab, der Empfänger ist aber `healthy`:** Schlägt eine Zustellung
   fehl (z. B. weil der Empfänger gerade neu gestartet wird), **pausiert** die
   Mobilithek die Zustellung des Abos und nimmt sie nicht von selbst wieder auf.
-  Der Puffer bleibt erhalten. Im Portal das Abo einmal auf Pull und wieder auf
-  Push stellen und jeweils speichern: Die Zustellung läuft dann genau beim
-  nächsten Paket weiter, ohne Verlust (beobachtet am 09.12.2026: letztes Paket
-  vor der Pause mit Daten von 08:00:57, erstes danach 08:00:58). Bis dahin das
-  Abo vorsorglich wieder auf `"mode": "pull"` stellen und den Collector neu
+  Im Portal das Abo einmal auf Pull und wieder auf Push stellen und jeweils
+  speichern (Checkliste in Abschnitt 4.6). Was danach kommt, hängt von der
+  Dauer der Pause ab:
+  - **Kurze Pause** (Minuten): Die Zustellung läuft genau beim nächsten Paket
+    weiter, ohne Verlust (09.12.2026, Tesla: letztes Paket vor der Pause mit
+    Daten von 08:00:57, erstes danach 08:00:58).
+  - **Lange Pause** (09.12. 17:52 bis 10.12. 09:30 MEZ, rund 15 h): Bei Tesla
+    und Monta lieferte die Mobilithek nur Daten ab etwa dem Wiederanstoßen
+    (Tesla ab 08:59, Monta ab 09:04 MEZ), der Rest ist **verloren**. EnBW
+    bekam dagegen den ganzen Rückstand ab 09.12. 12:45 MEZ nachgeliefert.
+    Wie lange die Mobilithek puffert, hängt also vom Angebot ab. Jede Pause
+    deshalb so schnell wie möglich beenden.
+
+  Bei einer langen Pause, die sich nicht gleich beheben lässt, das Abo
+  vorsorglich wieder auf `"mode": "pull"` stellen und den Collector neu
   erstellen. Den Empfänger deshalb nur neu starten, wenn es nötig ist, und
   danach prüfen, ob Pakete kommen. Der Stillstands-Wächter (Abschnitt 4 oben)
   meldet diesen Fall nach `AFIR_PUSH_STALL_MINUTES` im Log, unter `/status`
@@ -676,6 +737,36 @@ danach die Push-Abos wieder anstoßen (Abschnitt 4.6).
   aufgelaufenen Puffer ab dem letzten Snapshot nach (Tesla am 09.12.2026: ca.
   1 h Rückstand, 3–5 Pakete/s, also rund das Doppelte der laufenden Rate),
   danach laufend.
+
+### 6. Push-Abos nach einem Neustart wieder anstoßen
+
+Nach **jedem** Neustart des Empfängers (Deploy mit Änderungen am Empfänger,
+`docker compose restart`, Docker-Update, Reboot oder Stromausfall von `hal`)
+diese Checkliste abarbeiten. Die Mobilithek pausiert die Push-Abos sonst
+stillschweigend.
+
+1. Läuft der Empfänger? `docker compose ps` zeigt `afir-receiver` als
+   `Up … (healthy)`, und `/health` antwortet:
+
+   ```bash
+   curl -s http://127.0.0.1:8080/health
+   ```
+
+2. Ist der Funnel-Pfad noch gesetzt (`tailscale funnel status` listet `/push`)?
+   Nach einem Reboot startet `tailscaled` die Freigabe mit `--bg` von selbst.
+3. Im Mobilithek-Portal **je Push-Abo**: Abo öffnen, auf Pull stellen und
+   speichern, dann wieder auf Push stellen und speichern. Die Push-URL bleibt
+   gleich (`https://<host>.<tailnet>.ts.net/push/<AFIR_PUSH_TOKEN>/<subscription_id>`,
+   Werte in `~/docker/afir/secrets/`). „Verbindung testen“ allein reicht nicht.
+4. Nach 1–2 Minuten prüfen, dass wieder Pakete kommen: Im Herzschlag steht für
+   jedes Push-Abo eine Zahl größer `0`, und `/status` zeigt
+   `"stalled": false` mit aktuellem `last_package_utc` (Abschnitt 4).
+
+   ```bash
+   tail -n 2 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
+   ```
+
+5. Abos, die nach 5 Minuten noch `0` zeigen, noch einmal Pull → Push speichern.
 
 ---
 
@@ -927,7 +1018,10 @@ tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 
 ## 8. Nach längerem Ausfall
 
-Nach einem Strom-, Internet- oder Mobilithek-Ausfall musst du **nichts tun**.
+Nach einem Strom-, Internet- oder Mobilithek-Ausfall musst du für den
+Pull-Collector und den Tagesdienst **nichts tun**. Für Push-Abos gilt das
+nicht: Nach einem Reboot von `hal` oder einem Neustart des Empfängers die
+Checkliste in Abschnitt 4.6 abarbeiten, sonst bleiben sie pausiert.
 
 - Der Collector prüft bei jedem Durchgang das Alter der gespeicherten Zeiger in
   `/srv/afir/state/cursor.json`. Ist ein Zeiger älter als
