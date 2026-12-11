@@ -146,6 +146,17 @@ Rückstand?“: Ja, je nach Angebot.** Erste Daten nach dem Wiederanstoßen
 | Monta | 10.12. 09:04 MEZ | rund 15 h verloren |
 | EnBW | 09.12. 12:45 MEZ | ganzer Rückstand nachgeliefert |
 
+Erklärung: Ein neuer Snapshot leert den Puffer eines Abos (Testbericht vom
+30.11.2026). Nachgeliefert wird nur, was seit dem letzten Snapshot gepuffert
+ist. Tesla erreicht die Grenze von 3.500 Deltas bei rund 1,8 Deltas/s etwa alle
+30 min, das passt zum Datenbeginn rund 30 min vor dem Wiederanstoßen. EnBW
+schickt offenbar keine regelmäßigen Snapshots und behält deshalb den ganzen
+Rückstand.
+
+Am 11.12.2026 wiederholte sich das: Ein von Unattended-Upgrades geplanter
+Neustart von hal um 04:00 pausierte alle drei Push-Abos für rund 13 h
+(Kommentar in #95, RUNBOOK „Neustarts von `hal`“).
+
 Folgen:
 
 - Jeder Neustart des Empfängers (Deploy, Reboot, Docker-Update) kostet ohne

@@ -487,7 +487,7 @@ verkürzt den Durchgang kaum: die übrigen Abos brauchen zusammen schon einige
 Minuten. Ein größeres Limit verlängert ihn ungefähr linear. Es muss deutlich
 unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
 
-### Stand auf `hal` (04.12.2026)
+### Stand auf `hal` (11.12.2026)
 
 - Deploy vom Branch `agents/afir`, Checkout `~/docker/afir/repo`.
 - Übergangsbetrieb auf der microSD (Datenverzeichnis `~/docker/afir/data`,
@@ -503,10 +503,22 @@ unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
   gebaut.
 - Pi-hole lief vom 03.12. bis 04.12.2026 nicht (Portkonflikt 443 mit
   Tailscale, behoben). Das DNS-Override bleibt als Absicherung.
-- Noch offen: R2-Schreibzugang (`AFIR_R2_*`, Upload wird bis dahin
-  übersprungen) und Push über Tailscale Funnel (#95, #147). Entscheidung,
-  Messwerte und Reihenfolge:
+- Push über Tailscale Funnel (#95, #147) läuft seit 09./10.12.2026 für die
+  dynamischen Abos von Tesla, EnBW und Monta. Alle anderen Abos laufen per
+  Pull. Entscheidung, Messwerte und Reihenfolge:
   [Push-Entscheidung](../docs/afir-push-entscheidung-2026-12-04.md).
+- Noch offen: R2-Schreibzugang. `AFIR_R2_BUCKET` ist leer, der Tagesdienst
+  meldet `AFIR_R2_BUCKET is not set; skipping serving upload`, die
+  Serving-Dateien liegen nur unter `serving/` auf `hal`.
+- Tagesdienst auf der microSD: Der 10.12.2026 (430.302 Pakete, 1.125.246
+  Events, 204.811 Ladepunkte, mittlere Abdeckung 91 %) brauchte 54 min
+  (`duration=3263s`).
+- Die Abdeckung von SMATRICS, Grid & Co und Volkswagen ist aus Gründen beim
+  Betreiber niedrig, siehe
+  [Befund vom 11.12.2026](../docs/afir-abdeckung-befund-2026-12-11.md) (#155).
+- Persistentes Journal eingeschaltet, automatischer Neustart von
+  Unattended-Upgrades noch aktiv (23:55), siehe
+  [Neustarts von `hal`](#neustarts-von-hal).
 - Datenmenge am 04.12.2026 um 14 Uhr UTC: 144 MB im Datenverzeichnis nach
   etwa fünf Stunden Betrieb.
 
@@ -724,8 +736,14 @@ danach die Push-Abos wieder anstoßen (Abschnitt 4.6).
     und Monta lieferte die Mobilithek nur Daten ab etwa dem Wiederanstoßen
     (Tesla ab 08:59, Monta ab 09:04 MEZ), der Rest ist **verloren**. EnBW
     bekam dagegen den ganzen Rückstand ab 09.12. 12:45 MEZ nachgeliefert.
-    Wie lange die Mobilithek puffert, hängt also vom Angebot ab. Jede Pause
-    deshalb so schnell wie möglich beenden.
+    Erklärung, die zu beiden Fällen passt: **Ein neuer Snapshot leert den
+    Puffer eines Abos** (Testbericht vom 30.11.2026). Nach dem Wiederanstoßen
+    kommt also nur, was seit dem letzten Snapshot gepuffert ist. Tesla
+    erreicht bei rund 1,8 Deltas/s die Grenze von 3.500 Deltas etwa alle
+    30 min, deshalb gehen dort alle Daten bis auf etwa die letzte halbe Stunde
+    verloren. EnBW schickt offenbar keine regelmäßigen Snapshots, deshalb
+    bleibt dort alles im Puffer. Jede Pause deshalb so schnell wie möglich
+    beenden.
 
   Bei einer langen Pause, die sich nicht gleich beheben lässt, das Abo
   vorsorglich wieder auf `"mode": "pull"` stellen und den Collector neu
@@ -1037,6 +1055,62 @@ Checkliste in Abschnitt 4.6 abarbeiten, sonst bleiben sie pausiert.
 - Nach einem Stromausfall ohne Netzzeit lohnt ein kurzer Blick auf
   `timedatectl status`, weil sowohl TLS als auch die Zeiger-Altersprüfung eine
   korrekte Systemuhrzeit brauchen.
+
+### Neustarts von `hal`
+
+Jeder Neustart von `hal` pausiert alle Push-Abos (Abschnitt 4.5). Bei Tesla
+und Monta kostet das alle Daten bis zum Wiederanstoßen. Zwei Ursachen sind
+bisher aufgetreten:
+
+- **Geplante Neustarts durch Unattended-Upgrades.** Nach einem Update, das
+  `/var/run/reboot-required` setzt (z. B. dbus, libc, Kernel), plant
+  `unattended-upgrades` einen Neustart zur `Automatic-Reboot-Time`. Am
+  11.12.2026 um 04:00 hat das alle Push-Abos für rund 13 h angehalten
+  (Kommentar in #95). Ob und wann ein Neustart geplant ist, zeigen:
+
+  ```bash
+  grep -h "Shutdown msg" /var/log/unattended-upgrades/unattended-upgrades.log
+  ls /var/run/reboot-required
+  ```
+
+  Empfehlung: In `/etc/apt/apt.conf.d/52unattended-upgrades-local`
+  `Unattended-Upgrade::Automatic-Reboot "false";` setzen. Steht
+  `/var/run/reboot-required`, von Hand zu einer Zeit neu starten, in der
+  du direkt danach die Push-Abos wieder anstoßen kannst (Abschnitt 4.6).
+  Einen bereits geplanten Neustart bricht `sudo shutdown -c` ab.
+- **Ungeplante Neustarts.** Am 06., 07., 08. und 10.12.2026 startete `hal`
+  ohne geplanten Neustart neu, meist im Zeitfenster des Tagesdienstes
+  (ab 03:30, rund 1 h Last auf der microSD). Raspberry Pi OS schaltet einen
+  Hardware-Watchdog mit 1 min Timeout ein
+  (`/usr/lib/systemd/system.conf.d/40-rpi-enable-watchdog.conf`). Hängt das
+  System länger, startet es ohne Logeintrag neu. Vermutung: Der Tagesdienst
+  bringt die microSD unter Last zum Stocken. Das ist nicht belegt, weil das
+  Journal von Raspberry Pi OS nur im RAM liegt
+  (`/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf`). Der
+  SSD-Umzug (#62) dürfte die Ursache beheben.
+
+Persistentes Journal einschalten (seit 11.12.2026 auf `hal`), damit der
+nächste ungeplante Neustart nachvollziehbar ist. `--flush` schreibt das
+laufende Journal sofort nach `/var/log/journal`:
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=500M\n' | sudo tee /etc/systemd/journald.conf.d/50-persistent.conf
+sudo systemctl restart systemd-journald
+sudo journalctl --flush
+```
+
+Prüfen, ob es greift (`File path` muss unter `/var/log/journal` liegen):
+
+```bash
+journalctl --header | grep -m1 "File path"
+```
+
+Nach einem unerwarteten Neustart zeigt `journalctl --list-boots` die Boots
+und `journalctl -b -1 -e` das Ende des vorigen. Bei einem Watchdog-Reset
+endet es ohne Herunterfahren mitten im Betrieb, bei Unterspannung stehen
+dort meist `Undervoltage`-Meldungen. Den Stand der Spannung zeigt
+`vcgencmd get_throttled` (`0x0` = keine Unterspannung seit dem Boot).
 
 ---
 
