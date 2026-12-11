@@ -227,7 +227,10 @@ Dort diese Variablen setzen bzw. prüfen:
 - Der Tagesdienst verwendet `AFIR_RAW_RETENTION_DAYS` (Standard `14`, für die microSD
   `7`) und `AFIR_EVENTS_RETENTION_DAYS` (Standard leer). [Aufbewahrung](#aufbewahrung)
 - **Push-Empfänger:** `AFIR_PUSH_TOKEN` (nur nötig, wenn `afir-receiver`
-  genutzt wird; siehe Abschnitt 4).
+  genutzt wird; siehe Abschnitt 4). Optional `AFIR_PUSH_STALL_MINUTES`
+  (Standard `15`), `AFIR_PUSH_STALL_REMIND_HOURS` (Standard `6`) sowie
+  `AFIR_ALERT_TELEGRAM_BOT_TOKEN` und `AFIR_ALERT_TELEGRAM_CHAT_ID` für den
+  Stillstands-Wächter (#153).
 - **Cloudflare R2 (für den Tagesdienst #88/#94):** `AFIR_R2_ENDPOINT`,
   `AFIR_R2_BUCKET`, `AFIR_R2_ACCESS_KEY_ID`, `AFIR_R2_SECRET_ACCESS_KEY`
   eintragen (für den reinen Collector-Betrieb können sie zunächst leer bleiben).
@@ -615,6 +618,36 @@ Stundendatei, `tail -n 5` gibt deren letzte 5 Zeilen aus):
 tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
 ```
 
+Ein `"alive": true` heißt nur, dass der Empfänger läuft, nicht dass Pakete
+kommen. Ob die Push-Abos liefern, zeigt `/status` (ohne Token, nur auf dem
+Host erreichbar):
+
+```bash
+curl -s http://127.0.0.1:8080/status | python3 -m json.tool
+```
+
+Je Push-Abo stehen dort `operator`, `offer_id`, `last_package_utc` (Zeitpunkt des
+letzten gespeicherten Pakets, Testanfragen zählen nicht) und `stalled`.
+
+**Stillstands-Wächter (#153):** Kommt für ein Push-Abo länger als
+`AFIR_PUSH_STALL_MINUTES` (Standard 15) kein Paket, schreibt der Empfänger
+**einmal** eine `WARNING`-Zeile `Push stall: <Betreiber> (offer_id=…)` ins Log,
+alle `AFIR_PUSH_STALL_REMIND_HOURS` (Standard 6, `0` = aus) eine Erinnerung und
+eine `INFO`-Zeile `Push recovered`, sobald wieder Pakete kommen. Nach dem Start
+läuft die Frist ab Startzeit, weil ein Neustart der typische Auslöser ist.
+`/health` bleibt dabei `ok`, damit der Healthcheck den Empfänger nicht neu
+startet und die Pause verschlimmert.
+
+```bash
+docker compose --env-file ~/docker/afir/secrets/.env logs afir-receiver | grep -E 'Push (stall|recovered)'
+```
+
+Optional meldet der Empfänger Beginn und Ende eines Stillstands per Telegram,
+wenn `AFIR_ALERT_TELEGRAM_BOT_TOKEN` und `AFIR_ALERT_TELEGRAM_CHAT_ID` in der
+`.env` gesetzt sind (ohne beide Variablen keine Netzwerkzugriffe). Sendefehler
+landen nur im Log. Die Variablen wirken erst nach einem Neustart des Empfängers;
+danach die Push-Abos wieder anstoßen (Abschnitt 4.6).
+
 ### 5. Häufige Fehler beim Push-Empfänger
 
 - **Container startet immer neu (Exit-Code 2):** `AFIR_PUSH_TOKEN` fehlt in der
@@ -636,7 +669,9 @@ tail -n 5 "$(ls -t /srv/afir/raw/afir/fetchlog/date=*/*.jsonl | head -n 1)"
   vor der Pause mit Daten von 08:00:57, erstes danach 08:00:58). Bis dahin das
   Abo vorsorglich wieder auf `"mode": "pull"` stellen und den Collector neu
   erstellen. Den Empfänger deshalb nur neu starten, wenn es nötig ist, und
-  danach prüfen, ob Pakete kommen.
+  danach prüfen, ob Pakete kommen. Der Stillstands-Wächter (Abschnitt 4 oben)
+  meldet diesen Fall nach `AFIR_PUSH_STALL_MINUTES` im Log, unter `/status`
+  (`"stalled": true`) und, falls eingerichtet, per Telegram.
 - **Nach dem Umstellen kommen alte Daten:** Die Mobilithek liefert zuerst den
   aufgelaufenen Puffer ab dem letzten Snapshot nach (Tesla am 09.12.2026: ca.
   1 h Rückstand, 3–5 Pakete/s, also rund das Doppelte der laufenden Rate),
