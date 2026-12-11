@@ -49,6 +49,12 @@ from etl.afir.parser.connection_check import (
     TEST_REQUEST_MARKER,
     is_mobilithek_test_request,
 )
+from etl.afir.receiver.stall import (
+    DEFAULT_REMIND_HOURS,
+    DEFAULT_STALL_MINUTES,
+    StallWatcher,
+    telegram_notifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +93,12 @@ class ReceiverConfig:
     :param max_body_bytes: maximum allowed size for raw and decompressed bodies
     :param request_timeout_seconds: per-connection socket read/write timeout
     :param heartbeat_seconds: interval between fetchlog heartbeats in seconds
+    :param push_stall_minutes: minutes without packages before a push stall is
+        reported (#153)
+    :param push_stall_remind_hours: repeat the stall warning every N hours;
+        ``0`` disables reminders
+    :param alert_telegram_bot_token: optional Telegram bot token for stall alerts
+    :param alert_telegram_chat_id: optional Telegram chat id for stall alerts
     """
 
     data_dir: Path
@@ -97,6 +109,10 @@ class ReceiverConfig:
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
     heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS
+    push_stall_minutes: float = DEFAULT_STALL_MINUTES
+    push_stall_remind_hours: float = DEFAULT_REMIND_HOURS
+    alert_telegram_bot_token: str = ""
+    alert_telegram_chat_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +140,27 @@ def _env_text(env: Mapping[str, str], name: str, default: str) -> str:
     :return: stripped value or ``default``
     """
     return env.get(name, "").strip() or default
+
+
+def _env_non_negative_float(env: Mapping[str, str], name: str, default: float) -> float:
+    """Read a non-negative float from the environment; blank counts as unset.
+
+    :param env: environment mapping
+    :param name: variable name
+    :param default: fallback when unset or blank
+    :return: parsed value
+    :raises ConfigError: if the value is not a number or negative
+    """
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise ConfigError(f"{name} must be a non-negative number, got {raw!r}")
+    return value
 
 
 def load_receiver_config(
@@ -164,6 +201,12 @@ def load_receiver_config(
             f"AFIR_RECEIVER_PORT must be between 0 and 65535, got {resolved_port}"
         )
 
+    stall_minutes = _env_non_negative_float(
+        source, "AFIR_PUSH_STALL_MINUTES", DEFAULT_STALL_MINUTES
+    )
+    if stall_minutes <= 0:
+        raise ConfigError("AFIR_PUSH_STALL_MINUTES must be greater than 0")
+
     return ReceiverConfig(
         data_dir=data_dir
         or Path(_env_text(source, "AFIR_DATA_DIR", str(DEFAULT_DATA_DIR))),
@@ -175,6 +218,14 @@ def load_receiver_config(
         push_token=push_token,
         host=host or _env_text(source, "AFIR_RECEIVER_HOST", DEFAULT_HOST),
         port=resolved_port,
+        push_stall_minutes=stall_minutes,
+        push_stall_remind_hours=_env_non_negative_float(
+            source, "AFIR_PUSH_STALL_REMIND_HOURS", DEFAULT_REMIND_HOURS
+        ),
+        alert_telegram_bot_token=source.get(
+            "AFIR_ALERT_TELEGRAM_BOT_TOKEN", ""
+        ).strip(),
+        alert_telegram_chat_id=source.get("AFIR_ALERT_TELEGRAM_CHAT_ID", "").strip(),
     )
 
 
@@ -682,13 +733,25 @@ class PushRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self) -> None:
-        """Handle ``GET /health``; return 404 for every other path.
+        """Handle ``GET /health`` and ``GET /status``; 404 for every other path.
+
+        ``/health`` stays a plain liveness check (a restart would make a push
+        pause worse); ``/status`` reports the push stall watcher (#153).
 
         :return: ``None``
         """
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/health":
             self._send_response_bytes(200, b'{"status":"ok"}\n', "application/json")
+            return
+        if path == "/status":
+            body = json.dumps(
+                {"push": self.server.stall_watcher.status(self.server.now_ns())},
+                ensure_ascii=False,
+            )
+            self._send_response_bytes(
+                200, (body + "\n").encode("utf-8"), "application/json"
+            )
             return
         self._send_response_bytes(404, b"not found\n", "text/plain", close=True)
 
@@ -780,6 +843,9 @@ class PushRequestHandler(BaseHTTPRequestHandler):
             return
 
         self.server.record_package(sub.offer_id)
+        self.server.stall_watcher.record(
+            sub.offer_id, int(received_utc.timestamp()) * 1_000_000_000
+        )
         self._send_ack(info.coded_exchange_protocol)
 
     def _send_ack(self, coded_exchange_protocol: str) -> None:
@@ -833,6 +899,18 @@ class ReceiverServer(ThreadingHTTPServer):
         self._counts: dict[str, int] = {}
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
+
+        notifier = None
+        if config.alert_telegram_bot_token and config.alert_telegram_chat_id:
+            notifier = telegram_notifier(
+                config.alert_telegram_bot_token, config.alert_telegram_chat_id
+            )
+        self.stall_watcher = StallWatcher(
+            self.subscriptions,
+            stall_minutes=config.push_stall_minutes,
+            remind_hours=config.push_stall_remind_hours,
+            notifier=notifier,
+        )
 
         super().__init__((config.host, config.port), PushRequestHandler)
 
@@ -900,8 +978,21 @@ class ReceiverServer(ThreadingHTTPServer):
 
         return append_receiver_heartbeat(self.config.data_dir, run_at, counts)
 
+    def check_stalls(self) -> list[str]:
+        """Run the push stall watcher; never raises.
+
+        :return: alert texts emitted in this call
+        """
+        try:
+            return self.stall_watcher.check(self.now_ns())
+        except Exception:  # noqa: BLE001 - the watcher must never stop heartbeats
+            logger.exception("Push stall check failed")
+            return []
+
     def _heartbeat_loop(self) -> None:
         """Emit an initial heartbeat and then one every ``heartbeat_seconds``.
+
+        After every heartbeat the push stall watcher runs (#153).
 
         :return: ``None``
         """
@@ -910,6 +1001,7 @@ class ReceiverServer(ThreadingHTTPServer):
             self.flush_heartbeat()
         except OSError as exc:
             logger.error("Failed to write receiver heartbeat: %s", exc)
+        self.check_stalls()
 
         while not self._heartbeat_stop.is_set():
             delay = _seconds_until_next_heartbeat(
@@ -921,6 +1013,7 @@ class ReceiverServer(ThreadingHTTPServer):
                 self.flush_heartbeat()
             except OSError as exc:
                 logger.error("Failed to write receiver heartbeat: %s", exc)
+            self.check_stalls()
 
     def start_heartbeat(self) -> None:
         """Start the background heartbeat thread if not already running.
