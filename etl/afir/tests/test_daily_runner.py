@@ -53,6 +53,8 @@ class Recorder:
         self.cleanups: list[Path] = []
         self.fail_on: date | None = None
         self.publish_error: Exception | None = None
+        self.curated: list[Path] = []
+        self.curated_error: Exception | None = None
         self.cleanup_error: Exception | None = None
 
     def build(self, day: date, data_dir: Path) -> None:
@@ -79,6 +81,17 @@ class Recorder:
             raise self.publish_error
         return ["afir/afir_kreis_day.parquet"]
 
+    def publish_curated(self, data_dir: Path) -> list[str]:
+        """Record a curated upload or raise the configured error.
+
+        :param data_dir: pipeline data directory passed by the runner
+        :return: fake list of uploaded keys
+        """
+        self.curated.append(data_dir)
+        if self.curated_error is not None:
+            raise self.curated_error
+        return ["afir/afir_sites.parquet"]
+
     def cleanup(self, data_dir: Path) -> None:
         """Record a retention run or raise the configured error.
 
@@ -99,6 +112,7 @@ class Recorder:
             now,
             build_fn=self.build,
             publish_fn=self.publish,
+            publish_curated_fn=self.publish_curated,
             cleanup_fn=self.cleanup,
         )
 
@@ -320,6 +334,27 @@ def test_yesterday_is_taken_in_berlin_time(rec: Recorder) -> None:
     _write_marker(rec.data_dir, date(2026, 11, 29))
 
     assert rec.run(now) == [date(2026, 11, 30), YESTERDAY]
+
+
+def test_curated_upload_runs_after_serving_and_survives_errors(
+    rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The curated upload gets the data dir, runs even if serving failed,
+    and its own failure neither stops retention nor the service."""
+    _write_marker(rec.data_dir, YESTERDAY)
+    rec.publish_error = ValueError("serving shrunk")
+    rec.curated_error = ValueError("daily shrunk")
+
+    with caplog.at_level(logging.ERROR):
+        assert rec.run() == []
+
+    assert rec.curated == [rec.data_dir]
+    assert rec.cleanups == [rec.data_dir]
+    assert "Curated upload failed, retrying at the next run" in caplog.text
+
+    rec.curated_error = None
+    rec.run()
+    assert rec.curated == [rec.data_dir, rec.data_dir]
 
 
 def test_default_publish_and_cleanup_run_without_r2_and_raw_data(

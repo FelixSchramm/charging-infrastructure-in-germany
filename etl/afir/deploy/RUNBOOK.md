@@ -796,14 +796,18 @@ stillschweigend.
 
 Der Dienst `afir-daily` rechnet die Rohdaten jeden Morgen zu Tageswerten
 zusammen. Er läuft dauerhaft und arbeitet beim Start und danach täglich um
-03:30 Uhr (Europe/Berlin, auch bei Sommer- und Winterzeit) drei Schritte ab:
+03:30 Uhr (Europe/Berlin, auch bei Sommer- und Winterzeit) vier Schritte ab:
 
 1. Alle Tage ab `state/last_built_day` + 1 bis gestern werden nacheinander mit
    `build_day` aufbereitet (Nachholfunktion nach Strom- oder Netzausfall). Der
    Dienst prüft den freien Speicher vor jedem Tag. [Speicher im Blick behalten](#6-speicher-im-blick-behalten)
 2. Danach werden die beiden Serving-Dateien **einmal** nach R2 hochgeladen
    (auch wenn mehrere Tage nachgeholt wurden).
-3. Zuletzt wendet der Dienst die [Aufbewahrung](#aufbewahrung) auf Rohdaten
+3. Dann lädt der Dienst die Tageswerte je Ladepunkt hoch
+   (`afir/daily/date=YYYY-MM-DD/daily.parquet`, nur fehlende oder neu
+   gebaute Tage) und den neuesten Stammdaten-Stand (`afir/afir_sites.parquet`).
+   Beim ersten Lauf nach dem Deploy sind das alle vorhandenen Tage auf einmal.
+4. Zuletzt wendet der Dienst die [Aufbewahrung](#aufbewahrung) auf Rohdaten
    und bei gesetztem `AFIR_EVENTS_RETENTION_DAYS` auf Ereignisse an.
 
 ### Starten
@@ -843,6 +847,11 @@ die älter als `AFIR_RAW_RETENTION_DAYS` sind.
   kein Tag aufbereitet wurde. Zu wenige Tage oder Kreise gegenüber dem alten
   R2-Objekt lösen ebenfalls einen Abbruch aus (Plausibilitätsprüfung, #94); das
   alte Objekt bleibt dann erhalten.
+- **Der Upload der Tageswerte schlägt fehl:** Das Log enthält
+  `Curated upload failed`. Der fehlgeschlagene und alle späteren Tage werden
+  beim nächsten Lauf erneut versucht. `leer` oder weniger als 90 % der
+  Ladepunkte des alten Objekts lösen einen Abbruch aus; das alte Objekt
+  bleibt.
 - **Ohne `AFIR_R2_BUCKET`:** Der Upload wird übersprungen (Log-Hinweis, kein
   Fehler). Ist der Bucket gesetzt, aber eine andere `AFIR_R2_*`-Variable leer,
   steht deren Name im Log.
