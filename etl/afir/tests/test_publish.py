@@ -509,9 +509,27 @@ def test_curated_shrunk_day_is_refused(tmp_path: Path, s3: FakeS3) -> None:
     assert s3.objects[DAILY_KEY.format(day=FIRST_DAY)]["Body"] == old_body
 
 
-def test_curated_empty_day_is_refused(tmp_path: Path, s3: FakeS3) -> None:
-    """An empty daily file is never uploaded."""
+def test_curated_empty_new_day_is_skipped(
+    tmp_path: Path, s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An empty day not yet in R2 is skipped with a warning; later days still go."""
     _write_daily(tmp_path, FIRST_DAY, 0)
+    _write_daily(tmp_path, FIRST_DAY + timedelta(days=1), 3)
+
+    with caplog.at_level(logging.WARNING, logger=publish_mod.logger.name):
+        uploaded = publish_curated(tmp_path)
+
+    assert uploaded == [DAILY_KEY.format(day=FIRST_DAY + timedelta(days=1))]
+    assert "is empty; not uploading" in caplog.text
+
+
+def test_curated_empty_file_never_replaces_object(tmp_path: Path, s3: FakeS3) -> None:
+    """A rebuilt day that came out empty keeps the uploaded object."""
+    path = _write_daily(tmp_path, FIRST_DAY, 3)
+    publish_curated(tmp_path)
+    s3.puts.clear()
+    _write_daily(tmp_path, FIRST_DAY, 0)
+    _touch_later(path)
 
     with pytest.raises(ValueError, match="leer"):
         publish_curated(tmp_path)
@@ -543,6 +561,20 @@ def test_curated_dry_run_uploads_nothing(
 
     assert s3.puts == []
     assert f"Dry run: would upload {SITES_KEY}" in caplog.text
+
+
+def test_cli_curated_runs_even_if_serving_fails(
+    tmp_path: Path, s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing serving check still lets the curated upload run; exit code 1."""
+    _write_serving(tmp_path / "serving", [], [])
+    _write_daily(tmp_path, FIRST_DAY, 3)
+
+    with caplog.at_level(logging.ERROR, logger=publish_mod.logger.name):
+        assert main(["--data-dir", str(tmp_path)]) == 1
+
+    assert s3.puts == [DAILY_KEY.format(day=FIRST_DAY)]
+    assert "Serving upload failed" in caplog.text
 
 
 def test_cli_uploads_serving_and_curated(tmp_path: Path, s3: FakeS3) -> None:
