@@ -7,7 +7,7 @@ CLI entry point (the ``afir-daily`` Compose service runs it without arguments):
     uv run python -m etl.afir.daily_runner [--data-dir /data]
 
 Runs until it receives ``SIGTERM`` or ``SIGINT``. At start and then every day at
-03:30 ``Europe/Berlin`` it does three things in order:
+03:30 ``Europe/Berlin`` it does four things in order:
 
 1. Build every ``Europe/Berlin`` day from ``state/last_built_day`` + 1 up to
    yesterday with :func:`etl.afir.build_day.build_day`, oldest first. Free
@@ -16,7 +16,10 @@ Runs until it receives ``SIGTERM`` or ``SIGINT``. At start and then every day at
 2. Upload the serving files to R2 once with
    :func:`etl.afir.publish.publish_serving`. A failed upload never stops the
    service and never touches ``state/last_built_day``; the next run retries it.
-3. Delete eligible raw data and, if configured, curated events.
+3. Upload ``afir_daily`` (missing or rebuilt days) and the newest
+   ``afir_sites`` snapshot with :func:`etl.afir.publish.publish_curated`,
+   with the same error handling as step 2.
+4. Delete eligible raw data and, if configured, curated events.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ from etl.afir.collector.main import (
     _utc_now,
     low_disk_error,
 )
-from etl.afir.publish import publish_serving
+from etl.afir.publish import publish_curated, publish_serving
 from etl.afir.retention import (
     BERLIN_TZ,
     LAST_BUILT_DAY_FILE,
@@ -117,9 +120,10 @@ def run_once(
     *,
     build_fn: Callable[[date, Path], object] = build_day,
     publish_fn: Callable[[Path], object] = publish_serving,
+    publish_curated_fn: Callable[[Path], object] = publish_curated,
     cleanup_fn: Callable[[Path], object] = cleanup_raw,
 ) -> list[date]:
-    """Catch up missing days, upload the serving files once, apply retention.
+    """Catch up missing days, upload serving and curated files once, apply retention.
 
     The upload and the retention run even when no day was built or a day
     failed, so an upload that failed last time is retried at every run.
@@ -130,6 +134,8 @@ def run_once(
     :param current: timezone-aware current time; yesterday is taken in Berlin time
     :param build_fn: day builder; injectable for offline tests
     :param publish_fn: serving upload taking the ``serving`` directory
+    :param publish_curated_fn: ``afir_daily``/``afir_sites`` upload taking the
+        data directory
     :param cleanup_fn: raw retention taking the data directory
     :return: days built in this run, oldest first
     """
@@ -163,6 +169,20 @@ def run_once(
         )
     else:
         logger.info("Serving upload finished: %s", uploaded or "nothing uploaded")
+
+    try:
+        curated = publish_curated_fn(base)
+    except Exception as exc:  # incl. ValueError for an empty or shrunk file
+        logger.error(
+            "Curated upload failed, retrying at the next run: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+    else:
+        logger.info(
+            "Curated upload finished: %s",
+            f"{len(curated)} file(s)" if curated else "nothing uploaded",
+        )
 
     try:
         cleanup_fn(base)

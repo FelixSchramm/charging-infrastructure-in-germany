@@ -56,6 +56,26 @@ def read_parquet(key: str, env_prefix: str = "R2") -> pd.DataFrame | None:
     return pd.read_parquet(BytesIO(obj["Body"].read()))
 
 
+def list_objects(prefix: str, env_prefix: str = "R2") -> dict:
+    """List the objects under a key prefix with their last upload time.
+
+    :param prefix: key prefix, e.g. ``afir/daily/``
+    :param env_prefix: prefix of the credential variables, see :func:`_client`
+    :return: mapping of object key to its timezone-aware ``LastModified``
+    """
+    client = _client(env_prefix)
+    bucket = os.environ[f"{env_prefix}_BUCKET"]
+    objects = {}
+    kwargs = {"Bucket": bucket, "Prefix": prefix}
+    while True:
+        page = client.list_objects_v2(**kwargs)
+        for obj in page.get("Contents", []):
+            objects[obj["Key"]] = obj["LastModified"]
+        if not page.get("IsTruncated"):
+            return objects
+        kwargs["ContinuationToken"] = page["NextContinuationToken"]
+
+
 def check_plausible(
     df: pd.DataFrame,
     key: str,

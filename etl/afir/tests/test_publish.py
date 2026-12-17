@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+import os
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from botocore.exceptions import ClientError
 from etl import r2_storage
 from etl.afir import publish as publish_mod
 from etl.afir.collector.config import ConfigError
-from etl.afir.publish import main, publish_serving
+from etl.afir.publish import main, publish_curated, publish_serving
 from etl.afir.serving import (
     KREIS_DAY_FILENAME,
     KREIS_DAY_SCHEMA,
@@ -45,7 +46,11 @@ class FakeS3:
         """
         buffer = BytesIO()
         df.to_parquet(buffer, index=False)
-        self.objects[key] = {"Body": buffer.getvalue(), "Metadata": {}}
+        self.objects[key] = {
+            "Body": buffer.getvalue(),
+            "Metadata": {},
+            "LastModified": datetime.now(timezone.utc),
+        }
 
     def get_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803 - boto3 API
         """Return an object like boto3, or raise ``NoSuchKey``.
@@ -68,8 +73,26 @@ class FakeS3:
         :param Body: parquet bytes
         :param Metadata: object metadata
         """
-        self.objects[Key] = {"Body": Body, "Metadata": Metadata}
+        self.objects[Key] = {
+            "Body": Body,
+            "Metadata": Metadata,
+            "LastModified": datetime.now(timezone.utc),
+        }
         self.puts.append(Key)
+
+    def list_objects_v2(self, Bucket: str, Prefix: str, **kwargs) -> dict:  # noqa: N803
+        """List objects under a prefix in one page, like boto3.
+
+        :param Bucket: bucket name (ignored)
+        :param Prefix: key prefix
+        :return: dict with ``Contents`` and ``IsTruncated``
+        """
+        contents = [
+            {"Key": key, "LastModified": obj["LastModified"]}
+            for key, obj in sorted(self.objects.items())
+            if key.startswith(Prefix)
+        ]
+        return {"Contents": contents, "IsTruncated": False}
 
 
 @pytest.fixture
@@ -357,3 +380,181 @@ def test_default_prefix_still_uses_r2_variables(
     r2_storage._client("AFIR_R2")
     assert seen["endpoint_url"] == "https://afir.invalid"
     assert seen["aws_secret_access_key"] == "afir-secret"
+
+
+DAILY_KEY = "afir/daily/date={day}/daily.parquet"
+SITES_KEY = "afir/afir_sites.parquet"
+
+
+def _write_daily(data_dir: Path, day: date, points: int) -> Path:
+    """Write one ``curated/afir_daily`` partition with ``points`` charging points.
+
+    :param data_dir: pipeline data directory
+    :param day: Berlin day of the partition
+    :param points: number of distinct ``evse_id`` rows
+    :return: path of the written file
+    """
+    path = data_dir / "curated" / "afir_daily" / f"date={day}" / "daily.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "date": [day] * points,
+            "evse_id": [f"DE*ABC*E{k:05d}" for k in range(points)],
+            "offer_id": ["1"] * points,
+            "occupied_min": [60] * points,
+        }
+    ).to_parquet(path, index=False)
+    return path
+
+
+def _write_sites(data_dir: Path, day: date, points: int) -> Path:
+    """Write one ``curated/afir_sites`` snapshot with ``points`` charging points.
+
+    :param data_dir: pipeline data directory
+    :param day: snapshot day
+    :param points: number of distinct ``evse_id`` rows
+    :return: path of the written file
+    """
+    path = (
+        data_dir / "curated" / "afir_sites" / f"snapshot_date={day}" / "sites.parquet"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "evse_id": [f"DE*ABC*E{k:05d}" for k in range(points)],
+            "ags": ["11000"] * points,
+            "max_power_kw": [150.0] * points,
+        }
+    ).to_parquet(path, index=False)
+    return path
+
+
+def _touch_later(path: Path) -> None:
+    """Move the file's mtime one hour into the future, like a rebuild after upload.
+
+    :param path: local file
+    """
+    later = datetime.now(timezone.utc).timestamp() + 3600
+    os.utime(path, (later, later))
+
+
+def test_curated_first_upload(tmp_path: Path, s3: FakeS3) -> None:
+    """All daily days (oldest first) and the newest sites snapshot are uploaded."""
+    for offset in (1, 0):
+        _write_daily(tmp_path, FIRST_DAY + timedelta(days=offset), 3)
+    _write_sites(tmp_path, FIRST_DAY, 2)
+    _write_sites(tmp_path, FIRST_DAY + timedelta(days=1), 3)
+
+    uploaded = publish_curated(tmp_path)
+
+    first, second = FIRST_DAY, FIRST_DAY + timedelta(days=1)
+    assert uploaded == [
+        DAILY_KEY.format(day=first),
+        DAILY_KEY.format(day=second),
+        SITES_KEY,
+    ]
+    assert s3.objects[DAILY_KEY.format(day=first)]["Metadata"] == {
+        "datenstand": first.isoformat()
+    }
+    assert s3.objects[SITES_KEY]["Metadata"] == {"datenstand": second.isoformat()}
+    sites = pd.read_parquet(BytesIO(s3.objects[SITES_KEY]["Body"]))
+    assert len(sites) == 3
+
+
+def test_curated_second_run_uploads_only_new_or_rebuilt(
+    tmp_path: Path, s3: FakeS3
+) -> None:
+    """Unchanged days and an unchanged snapshot are skipped; rebuilt or new
+    days are sent again."""
+    old = _write_daily(tmp_path, FIRST_DAY, 3)
+    rebuilt = _write_daily(tmp_path, FIRST_DAY + timedelta(days=1), 3)
+    _write_sites(tmp_path, FIRST_DAY, 3)
+    publish_curated(tmp_path)
+    s3.puts.clear()
+
+    assert publish_curated(tmp_path) == []
+
+    _write_daily(tmp_path, FIRST_DAY + timedelta(days=1), 3)
+    _touch_later(rebuilt)
+    new_day = FIRST_DAY + timedelta(days=2)
+    _write_daily(tmp_path, new_day, 3)
+    _touch_later(
+        tmp_path / "curated" / "afir_daily" / f"date={new_day}" / "daily.parquet"
+    )
+
+    assert publish_curated(tmp_path) == [
+        DAILY_KEY.format(day=FIRST_DAY + timedelta(days=1)),
+        DAILY_KEY.format(day=new_day),
+    ]
+    assert DAILY_KEY.format(day=FIRST_DAY) not in s3.puts
+    assert old.is_file()
+
+
+def test_curated_shrunk_day_is_refused(tmp_path: Path, s3: FakeS3) -> None:
+    """A rebuilt day with far fewer charging points keeps the old object and
+    stops the later days."""
+    shrunk = _write_daily(tmp_path, FIRST_DAY, 10)
+    publish_curated(tmp_path)
+    old_body = s3.objects[DAILY_KEY.format(day=FIRST_DAY)]["Body"]
+    s3.puts.clear()
+
+    _write_daily(tmp_path, FIRST_DAY, 5)
+    _touch_later(shrunk)
+    _write_daily(tmp_path, FIRST_DAY + timedelta(days=1), 10)
+
+    with pytest.raises(ValueError, match="Abbruch, alte Datei bleibt"):
+        publish_curated(tmp_path)
+
+    assert s3.puts == []
+    assert s3.objects[DAILY_KEY.format(day=FIRST_DAY)]["Body"] == old_body
+
+
+def test_curated_empty_day_is_refused(tmp_path: Path, s3: FakeS3) -> None:
+    """An empty daily file is never uploaded."""
+    _write_daily(tmp_path, FIRST_DAY, 0)
+
+    with pytest.raises(ValueError, match="leer"):
+        publish_curated(tmp_path)
+
+    assert s3.puts == []
+
+
+def test_curated_without_bucket_or_data_is_a_noop(
+    tmp_path: Path, s3: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No bucket skips everything; an empty data directory uploads nothing."""
+    assert publish_curated(tmp_path) == []
+
+    _write_daily(tmp_path, FIRST_DAY, 3)
+    monkeypatch.delenv("AFIR_R2_BUCKET")
+    assert publish_curated(tmp_path) == []
+    assert s3.puts == []
+
+
+def test_curated_dry_run_uploads_nothing(
+    tmp_path: Path, s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A dry run checks and logs, but writes nothing."""
+    _write_daily(tmp_path, FIRST_DAY, 3)
+    _write_sites(tmp_path, FIRST_DAY, 3)
+
+    with caplog.at_level(logging.INFO, logger=publish_mod.logger.name):
+        assert publish_curated(tmp_path, dry_run=True) == []
+
+    assert s3.puts == []
+    assert f"Dry run: would upload {SITES_KEY}" in caplog.text
+
+
+def test_cli_uploads_serving_and_curated(tmp_path: Path, s3: FakeS3) -> None:
+    """The CLI sends the serving files and then the curated files."""
+    _write_serving(tmp_path / "serving", _kreis_rows(1, 1), _operator_rows(1, 1))
+    _write_daily(tmp_path, FIRST_DAY, 3)
+    _write_sites(tmp_path, FIRST_DAY, 3)
+
+    assert main(["--data-dir", str(tmp_path)]) == 0
+    assert s3.puts == [
+        KREIS_KEY,
+        OPERATOR_KEY,
+        DAILY_KEY.format(day=FIRST_DAY),
+        SITES_KEY,
+    ]
