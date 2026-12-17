@@ -194,7 +194,9 @@ def _publish_daily(data_dir: Path, prefix: str, dry_run: bool) -> list[str]:
     A day counts as newer when its local file was written after the object's
     ``LastModified``, e.g. after a manual rebuild with ``build_day``. Days are
     sent oldest first; the first failing day stops the run, the next run
-    retries it because it is still missing or newer.
+    retries it because it is still missing or newer. An empty day that is not
+    in R2 yet (e.g. the day before the first subscription delivered) is
+    skipped with a warning; an empty file never replaces an existing object.
 
     :param data_dir: private AFIR data directory
     :param prefix: key prefix in the bucket, including the trailing slash
@@ -213,7 +215,11 @@ def _publish_daily(data_dir: Path, prefix: str, dry_run: bool) -> list[str]:
             continue
         previous = read_parquet(key, env_prefix=ENV_PREFIX) if key in remote else None
         day = _DAILY_PART_RE.fullmatch(partition).group(1)
-        if _upload(pd.read_parquet(path), key, previous, day, dry_run):
+        df = pd.read_parquet(path)
+        if df.empty and key not in remote:
+            logger.warning("%s is empty; not uploading %s", path, key)
+            continue
+        if _upload(df, key, previous, day, dry_run):
             uploaded.append(key)
     return uploaded
 
@@ -309,13 +315,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.environ.get("AFIR_DATA_DIR", "").strip() or str(DEFAULT_DATA_DIR)
     )
     try:
-        uploaded = publish_serving(data_dir / SERVING_DIR, dry_run=args.dry_run)
-        uploaded += publish_curated(data_dir, dry_run=args.dry_run)
+        steps = (
+            (
+                "Serving",
+                lambda: publish_serving(data_dir / SERVING_DIR, dry_run=args.dry_run),
+            ),
+            ("Curated", lambda: publish_curated(data_dir, dry_run=args.dry_run)),
+        )
+        uploaded: list[str] = []
+        failed = False
+        for name, step in steps:
+            try:
+                uploaded += step()
+            except ConfigError:
+                raise
+            except Exception as exc:  # one log line per step, then the next step
+                logger.error("%s upload failed: %s: %s", name, type(exc).__name__, exc)
+                failed = True
     except ConfigError as exc:
         logger.error("Invalid configuration: %s", exc)
         return 2
-    except Exception as exc:  # any failure gets one log line and exit code 1
-        logger.error("Serving upload failed: %s: %s", type(exc).__name__, exc)
+    if failed:
         return 1
     if uploaded:
         logger.info("Uploaded %d file(s): %s", len(uploaded), ", ".join(uploaded))
