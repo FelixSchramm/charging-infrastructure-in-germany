@@ -487,7 +487,7 @@ verkürzt den Durchgang kaum: die übrigen Abos brauchen zusammen schon einige
 Minuten. Ein größeres Limit verlängert ihn ungefähr linear. Es muss deutlich
 unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
 
-### Stand auf `hal` (11.12.2026)
+### Stand auf `hal` (17.12.2026)
 
 - Deploy vom Branch `agents/afir`, Checkout `~/docker/afir/repo`.
 - Übergangsbetrieb auf der microSD (Datenverzeichnis `~/docker/afir/data`,
@@ -507,9 +507,13 @@ unter `AFIR_CURSOR_MAX_AGE_MIN` bleiben.
   dynamischen Abos von Tesla, EnBW und Monta. Alle anderen Abos laufen per
   Pull. Entscheidung, Messwerte und Reihenfolge:
   [Push-Entscheidung](../docs/afir-push-entscheidung-2026-12-04.md).
-- Noch offen: R2-Schreibzugang. `AFIR_R2_BUCKET` ist leer, der Tagesdienst
-  meldet `AFIR_R2_BUCKET is not set; skipping serving upload`, die
-  Serving-Dateien liegen nur unter `serving/` auf `hal`.
+- R2-Upload läuft (Stand 17.12.2026). Der Tagesdienst lädt nach jedem Lauf
+  `afir/afir_kreis_day.parquet` und `afir/afir_operator_day.parquet` in den
+  Bucket des Dashboards (Metadaten `datenstand` = letzter Tag). Beide Dateien
+  enthalten die ganze Historie ab 04.12.2026 und werden jede Nacht komplett
+  überschrieben. `publish.py` bricht ab, wenn die neue Datei weniger Tage,
+  Kreise oder Betreiber hat als das Objekt in R2. Die einzige Kopie der
+  Historie liegt unter `curated/afir_daily/` auf `hal` (Backup: #62).
 - Tagesdienst auf der microSD: Der 10.12.2026 (430.302 Pakete, 1.125.246
   Events, 204.811 Ladepunkte, mittlere Abdeckung 91 %) brauchte 54 min
   (`duration=3263s`).
